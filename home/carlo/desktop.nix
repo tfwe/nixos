@@ -1,4 +1,4 @@
-{ pkgs, self, ... }: let
+{ config, pkgs, self, ... }: let
   system = pkgs.stdenv.hostPlatform.system;
 in {
   home.packages = with pkgs; [
@@ -18,6 +18,16 @@ in {
     vlc
     wl-clipboard
   ];
+
+  programs.hermes-agent.desktop.enable = true;
+
+  services.hermes-agent = {
+    enable = true;
+    gateway.enable = true;
+    # Untracked local env file for API keys (e.g. OPENROUTER_API_KEY=...).
+    # Home Manager overwrites ~/.hermes/.env on each switch; missing files warn without failing.
+    environmentFiles = [ "${config.home.homeDirectory}/.config/hermes/env" ];
+  };
 
   systemd.user.services.rclone-gdrive = {
     Unit = {

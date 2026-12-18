@@ -18,6 +18,8 @@
 
     fish.enable = true;
 
+    hermes-agent.enable = true;
+
     ssh = {
       enable = true;
       enableDefaultConfig = false;
