@@ -1,0 +1,32 @@
+name: NixOS Fleet CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Lint and evaluate
+        run: |
+          nix develop -c bash -euo pipefail -c '
+            ./scripts/check.sh
+            statix check .
+            deadnix --fail .
+            shellcheck hosts/xps-installer/install-xps.sh
+          '
+          nix eval .#nixosConfigurations.xps.config.system.build.toplevel.drvPath
+          nix eval .#nixosConfigurations.pc.config.system.build.toplevel.drvPath
+          nix eval .#nixosConfigurations.xps-installer.config.system.build.isoImage.drvPath
+          nix eval .#packages.x86_64-linux.xps-installer-iso.drvPath
+          nix build --no-link .#sweet-mars

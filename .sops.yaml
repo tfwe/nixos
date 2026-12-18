@@ -1,0 +1,10 @@
+keys:
+  - &admin_wsl age1uyjktnsx9fzqvv05yvfphe96yazajytwkwwv3szh2vjd5qg3nakqfhvp7m
+  - &host_xps age1d4e29vjvp74wfdxj7yw520nz2fsc3ckeq9yv3qk3j920z9zzmgvs3xrsus
+
+creation_rules:
+  - path_regex: secrets/xps\.yaml$
+    key_groups:
+      - age:
+          - *admin_wsl
+          - *host_xps
