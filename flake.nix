@@ -36,6 +36,8 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
+    hermes-agent.url = "github:NousResearch/hermes-agent";
+
     # Keep pi-nixos on its own pinned lock to avoid disrupting the live Pi.
     pi-nixos.url = "github:tfwe/pi-nixos";
   };
@@ -50,6 +52,7 @@
     lanzaboote,
     sops-nix,
     nixos-wsl,
+    hermes-agent,
     pi-nixos,
   }@inputs: let
     system = "x86_64-linux";
@@ -104,7 +107,10 @@
           {
             home-manager = {
               extraSpecialArgs = { inherit inputs self; };
-              sharedModules = [ plasma-manager.homeModules.plasma-manager ];
+              sharedModules = [
+                plasma-manager.homeModules.plasma-manager
+                hermes-agent.homeManagerModules.default
+              ];
               useGlobalPkgs = true;
               useUserPackages = true;
               backupFileExtension = "backup";
@@ -125,7 +131,10 @@
           {
             home-manager = {
               extraSpecialArgs = { inherit inputs self; };
-              sharedModules = [ plasma-manager.homeModules.plasma-manager ];
+              sharedModules = [
+                plasma-manager.homeModules.plasma-manager
+                hermes-agent.homeManagerModules.default
+              ];
               useGlobalPkgs = true;
               useUserPackages = true;
               backupFileExtension = "backup";
@@ -146,6 +155,7 @@
           {
             home-manager = {
               extraSpecialArgs = { inherit inputs self; };
+              sharedModules = [ hermes-agent.homeManagerModules.default ];
               useGlobalPkgs = true;
               useUserPackages = true;
               backupFileExtension = "backup";

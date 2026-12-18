@@ -10,6 +10,9 @@
 
   hardware.bluetooth.enable = true;
 
+  # Keep user services (e.g. hermes-agent) running after logout.
+  users.users.carlo.linger = true;
+
   fonts = {
     packages = with pkgs; [
       nerd-fonts.agave
