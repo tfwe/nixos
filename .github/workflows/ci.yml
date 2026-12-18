@@ -27,6 +27,8 @@ jobs:
           '
           nix eval .#nixosConfigurations.xps.config.system.build.toplevel.drvPath
           nix eval .#nixosConfigurations.pc.config.system.build.toplevel.drvPath
+          nix eval .#nixosConfigurations.pc-wsl.config.system.build.toplevel.drvPath
+          nix eval .#packages.x86_64-linux.pc-wsl-tarball.drvPath
           nix eval .#nixosConfigurations.xps-installer.config.system.build.isoImage.drvPath
           nix eval .#packages.x86_64-linux.xps-installer-iso.drvPath
           nix build --no-link .#sweet-mars

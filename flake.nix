@@ -31,6 +31,10 @@
       url = "github:Mic92/sops-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    nixos-wsl = {
+      url = "github:nix-community/NixOS-WSL/main";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     # Keep pi-nixos on its own pinned lock to avoid disrupting the live Pi.
     pi-nixos.url = "github:tfwe/pi-nixos";
@@ -45,6 +49,7 @@
     disko,
     lanzaboote,
     sops-nix,
+    nixos-wsl,
     pi-nixos,
   }@inputs: let
     system = "x86_64-linux";
@@ -77,6 +82,7 @@
     packages.${system} = (import ./pkgs pkgs) // {
       deploy = deployPkg;
       xps-installer-iso = self.nixosConfigurations.xps-installer.config.system.build.isoImage;
+      pc-wsl-tarball = self.nixosConfigurations.pc-wsl.config.system.build.tarballBuilder;
     };
 
     apps.${system}.deploy = {
@@ -124,6 +130,26 @@
               useUserPackages = true;
               backupFileExtension = "backup";
               users.carlo = import ./home/carlo/pc.nix;
+            };
+          }
+        ];
+      };
+
+      pc-wsl = nixpkgs.lib.nixosSystem {
+        inherit system;
+        specialArgs = { inherit inputs self; };
+        modules = [
+          nixos-wsl.nixosModules.default
+          sops-nix.nixosModules.sops
+          ./hosts/pc-wsl
+          home-manager.nixosModules.home-manager
+          {
+            home-manager = {
+              extraSpecialArgs = { inherit inputs self; };
+              useGlobalPkgs = true;
+              useUserPackages = true;
+              backupFileExtension = "backup";
+              users.carlo = import ./home/carlo/pc-wsl.nix;
             };
           }
         ];
