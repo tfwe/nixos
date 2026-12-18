@@ -8,5 +8,6 @@
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICcHM3MP5d+Exp4UkUFgb9GmS2SSjyoT/cudskDjkPUe nixpi"
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINr5QrsZZfDFjJaqhpnRapaXp+2NYLiB9MEMp2d4W3QW pixel8"
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsSWCDkWxwQE+oSMKQph1g3dl/iy6Mx4zQCYbae9tun carlo@xps"
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJVhCKzgFP32jJSu6WmwXi5WNO0tj5WouoCzr7Basn+b carlo@pc-wsl"
   ];
 }
