@@ -79,6 +79,7 @@
     ];
     kernelModules = [ "kvm-intel" ];
     loader = {
+      timeout = 5;
       systemd-boot = {
         enable = true;
         configurationLimit = 5;
@@ -93,6 +94,9 @@
       cleanOnBoot = true;
     };
   };
+
+  # Dual-boot with Windows: keep hardware RTC in local time
+  time.hardwareClockInLocalTime = true;
 
   hardware.enableRedistributableFirmware = lib.mkDefault true;
   hardware.cpu.intel.updateMicrocode = lib.mkDefault config.hardware.enableRedistributableFirmware;
