@@ -1,4 +1,4 @@
-{
+{ pkgs, ... }: {
   imports = [
     ./core.nix
     ./neovim.nix
@@ -10,6 +10,10 @@
     username = "carlo";
     homeDirectory = "/home/carlo";
     stateVersion = "26.11";
+    packages = with pkgs; [
+      deadlock-mod-manager
+      vacuum-tube
+    ];
   };
 
   systemd.user.startServices = "sd-switch";
