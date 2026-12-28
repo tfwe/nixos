@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Unified coding & Draft-PR runner for all agents (Grok, Gemini, Hermes, Antigravity).
-# Resolves live backend model slugs dynamically by capability tier so vendor slug
-# renames/deprecations never break prompts, skills, or unattended runs.
-# Writes a handoff summary to ~/.local/state/agent-bus/ on completion.
+# Resolves live backend model slugs dynamically by capability tier with strict
+# quota-safe fallbacks (never silently falls back to Carbon or Claude Opus).
+# Supports explicit on-demand Carbon/Opus (--tier carbon, --plan-tier carbon, --plan-only,
+# or --model <slug> --allow-expensive) and writes handoffs to ~/.local/state/agent-bus/.
 
 for p in "/nix/var/nix/profiles/default/bin" "/usr/local/bin" "$HOME/bin" "$HOME/.local/bin"; do
   case ":$PATH:" in
@@ -31,7 +32,11 @@ TASK_TEXT=""
 TASK_FILE=""
 BACKEND="auto"
 TIER="${AGENT_CODE_TIER:-orchestrator}"
+PLAN_TIER=""
+PLAN_ONLY="0"
+PLAN_OUT=""
 EXPLICIT_MODEL="${AGENT_CODE_AGY_MODEL:-}"
+ALLOW_EXPENSIVE="0"
 AGY_EFFORT="${AGENT_CODE_AGY_EFFORT:-}"
 CHECK_CMD=""
 TIMEOUT_SEC="600"
@@ -49,6 +54,7 @@ usage() {
   cat << 'EOF'
 Usage:
   agent-code-run --branch <feat/...> --title "<PR title>" (--task "<text>" | --task-file <path>) [options]
+  agent-code-run --plan-only (--task "<text>" | --task-file <path>) [--tier carbon|carbon-high|orchestrator] [--plan-out <path>]
   agent-code-run --doctor [--post-alert]
 
 Options:
@@ -62,8 +68,14 @@ Options:
   --allow-extra-files   Allow staging files outside --files (still blocks scratch/secret junk)
   --allow-lockfile      Allow flake.lock changes to be staged (blocked by default to prevent churn)
   --backend <mode>      auto | agy | qwen4 (default: auto)
-  --tier <tier>         orchestrator | high | medium | fast | local (default: orchestrator)
-  --model <slug>        Explicit agy model override (validated against live `agy models`; falls back to --tier if retired)
+  --tier <tier>         Quota-safe: orchestrator | high | medium | fast | local (default: orchestrator)
+                        Explicit opt-in: carbon (Orchestrator Carbon) | carbon-high (Gemini 4 Carbon High)
+  --plan-tier <tier>    Run a read-only planning pass (--mode plan) with this tier first (e.g. --plan-tier carbon),
+                        then execute edits with --tier / --backend (also sets qwen4 plan model)
+  --plan-only           Run only the read-only planning pass (--mode plan) without editing git or opening a PR
+  --plan-out <path>     Optional file path to save the generated plan
+  --model <slug>        Explicit agy model override (Carbon/Opus slugs require --allow-expensive)
+  --allow-expensive     Explicitly permit Carbon or Claude Opus slugs with --model
   --effort <level>      agy effort (omitted automatically for *orchestrator* models)
   --check <cmd>         Shell verification command to run before committing
   --timeout <sec>       agy-run timeout in seconds (default: 600)
@@ -89,7 +101,11 @@ while [[ $# -gt 0 ]]; do
     --allow-lockfile) ALLOW_LOCKFILE="1"; shift ;;
     --backend) BACKEND="$2"; shift 2 ;;
     --tier) TIER="$2"; shift 2 ;;
+    --plan-tier) PLAN_TIER="$2"; shift 2 ;;
+    --plan-only) PLAN_ONLY="1"; shift ;;
+    --plan-out) PLAN_OUT="$2"; shift 2 ;;
     --model) EXPLICIT_MODEL="$2"; shift 2 ;;
+    --allow-expensive) ALLOW_EXPENSIVE="1"; shift ;;
     --effort) AGY_EFFORT="$2"; shift 2 ;;
     --check) CHECK_CMD="$2"; shift 2 ;;
     --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
@@ -103,45 +119,51 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Ranked preference lists per capability tier (single seam for vendor slug churn).
-# Returns "<resolved_slug>\t<status>\t<note>" via Python against live `agy models`.
 fetch_agy_models() {
   if [[ -x "$AGY_BIN" ]]; then
     timeout 15 "$AGY_BIN" models 2>/dev/null || true
   fi
 }
 
+# Resolves live model slugs against `agy models`.
+# Quota-safe tiers NEVER fall back to Carbon or Claude Opus.
+# Explicit opt-in tiers (`carbon`, `carbon-high`) or `--model <slug> --allow-expensive` unlock them.
+# Output: "<resolved_slug>\t<status>\t<note>" (exits 1 if blocked or no safe model exists).
 resolve_tier_model() {
   local tier="$1"
   local explicit="$2"
-  local models_raw="$3"
-  python3 - "$tier" "$explicit" "$models_raw" << 'PY'
+  local allow_exp="$3"
+  local models_raw="$4"
+  python3 - "$tier" "$explicit" "$allow_exp" "$models_raw" << 'PY'
 import sys
 
 tier = sys.argv[1].strip().lower()
 explicit = sys.argv[2].strip()
-raw = sys.argv[3]
+allow_exp = sys.argv[3].strip() == "1"
+raw = sys.argv[4]
 
-PREFS = {
+def is_expensive(slug: str) -> bool:
+    s = slug.lower()
+    return ("carbon" in s) or ("opus" in s) or (s == "gemini-pro-orchestrator")
+
+SAFE_PREFS = {
     "orchestrator": [
         "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator",
         "gemini-4-neon-high",
-        "claude-opus-5-5-high",
-        "gemini-4-carbon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-helium-high",
     ],
     "high": [
         "gemini-4-neon-high",
         "gemini-4-neon-xhigh",
-        "claude-opus-5-5-high",
-        "gemini-4-carbon-high",
         "gemini-pro-orchestrator-neon",
+        "gemini-helium-high",
     ],
     "medium": [
         "gemini-4-neon-medium",
         "claude-sonnet-5-5-medium",
-        "gemini-4-carbon-medium",
         "gemini-helium-medium",
+        "gemini-4-hydrogen-medium",
     ],
     "fast": [
         "gemini-helium-medium",
@@ -151,8 +173,25 @@ PREFS = {
     ],
 }
 
-if tier not in PREFS:
-    tier = "orchestrator"
+EXPENSIVE_PREFS = {
+    "carbon": [
+        "gemini-pro-orchestrator",
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+    ],
+    "carbon-high": [
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-pro-orchestrator",
+    ],
+}
+
+ALL_PREFS = {**SAFE_PREFS, **EXPENSIVE_PREFS}
+if tier not in ALL_PREFS:
+    print(f"\tFAIL\tunknown tier '{tier}' (valid: {', '.join(ALL_PREFS.keys())}, local)")
+    sys.exit(1)
+
+tier_is_expensive = tier in EXPENSIVE_PREFS
 
 available = []
 for line in raw.splitlines():
@@ -163,8 +202,12 @@ for line in raw.splitlines():
     if "-" in slug and slug not in available:
         available.append(slug)
 
-prefs = PREFS[tier]
+prefs = ALL_PREFS[tier]
 primary = prefs[0]
+
+if explicit and is_expensive(explicit) and not (allow_exp or tier_is_expensive):
+    print(f"\tFAIL\trefusing expensive model '{explicit}' without --allow-expensive (or --tier carbon)")
+    sys.exit(1)
 
 if not available:
     chosen = explicit or primary
@@ -175,30 +218,46 @@ if explicit:
     if explicit in available:
         print(f"{explicit}\tOK\texplicit override verified live")
         sys.exit(0)
-    # Explicit slug retired: fall through to tier resolution with warning
     note_prefix = f"explicit model '{explicit}' not in live `agy models`; "
 else:
     note_prefix = ""
 
+pool = available if tier_is_expensive else [s for s in available if not is_expensive(s)]
+
 for idx, cand in enumerate(prefs):
-    if cand in available:
+    if cand in pool:
         if idx == 0 and not note_prefix:
             print(f"{cand}\tOK\tprimary tier '{tier}' slug verified live")
         else:
             print(f"{cand}\tWARN\t{note_prefix}primary '{primary}' missing; fell back to '{cand}'")
         sys.exit(0)
 
-# Pattern fallback if an entire generation was renamed
-if tier == "orchestrator":
-    pat_matches = [s for s in available if "orchestrator" in s] or [s for s in available if s.endswith("-high")]
-elif tier == "high":
-    pat_matches = [s for s in available if s.endswith("-high") or s.endswith("-xhigh")]
-elif tier == "medium":
-    pat_matches = [s for s in available if s.endswith("-medium")]
-else:
-    pat_matches = [s for s in available if "helium" in s or s.endswith("-low") or s.endswith("-medium")]
+if not pool:
+    print(f"\tFAIL\t{note_prefix}no quota-safe models available in live `agy models` (refusing to auto-fallback to Carbon/Opus)")
+    sys.exit(1)
 
-chosen = pat_matches[0] if pat_matches else available[0]
+# Pattern fallback strictly within the allowed pool (never crosses into Carbon/Opus for safe tiers)
+if tier == "orchestrator":
+    pat_matches = [s for s in pool if "orchestrator" in s] or [s for s in pool if "neon" in s and s.endswith("-high")] or [s for s in pool if s.endswith("-high")]
+elif tier == "high":
+    pat_matches = [s for s in pool if "neon" in s and (s.endswith("-high") or s.endswith("-xhigh"))] or [s for s in pool if s.endswith("-high")]
+elif tier == "medium":
+    pat_matches = [s for s in pool if s.endswith("-medium")]
+elif tier == "fast":
+    pat_matches = [s for s in pool if "helium" in s or s.endswith("-low") or s.endswith("-medium")]
+elif tier == "carbon":
+    pat_matches = [s for s in pool if s == "gemini-pro-orchestrator" or "carbon" in s]
+else:
+    pat_matches = [s for s in pool if "carbon" in s]
+
+if not pat_matches:
+    if tier_is_expensive:
+        print(f"\tFAIL\t{note_prefix}no Carbon models available in live `agy models`")
+        sys.exit(1)
+    chosen = pool[0]
+else:
+    chosen = pat_matches[0]
+
 print(f"{chosen}\tWARN\t{note_prefix}all ranked '{tier}' slugs missing; pattern-matched '{chosen}'")
 PY
 }
@@ -236,16 +295,20 @@ run_doctor() {
 
   local models_raw
   models_raw="$(fetch_agy_models)"
-  for t in orchestrator high medium fast; do
+  for t in orchestrator high medium fast carbon carbon-high; do
     local res slug status note
-    res="$(resolve_tier_model "$t" "" "$models_raw")"
+    res="$(resolve_tier_model "$t" "" "0" "$models_raw" || true)"
     IFS=$'\t' read -r slug status note <<< "$res"
     if [[ "$status" == "OK" ]]; then
       echo "  [OK]   tier=$t -> $slug"
-    else
+    elif [[ "$status" == "WARN" ]]; then
       echo "  [WARN] tier=$t -> $slug ($note)"
       warns=$((warns + 1))
       alerts+=("tier=$t drifted -> $slug ($note)")
+    else
+      echo "  [FAIL] tier=$t -> ${note:-resolution failed}"
+      fails=$((fails + 1))
+      alerts+=("tier=$t failed: ${note:-unknown}")
     fi
   done
 
@@ -314,10 +377,6 @@ if [[ "$DOCTOR_MODE" == "1" ]]; then
   exit $?
 fi
 
-[[ -n "$BRANCH" ]] || { echo "ERROR: --branch is required" >&2; exit 2; }
-[[ "$BRANCH" != "main" && "$BRANCH" != "master" ]] || { echo "ERROR: refusing to work on $BRANCH" >&2; exit 2; }
-[[ -n "$PR_TITLE" ]] || { echo "ERROR: --title is required" >&2; exit 2; }
-
 if [[ -n "$TASK_FILE" ]]; then
   [[ -r "$TASK_FILE" ]] || { echo "ERROR: cannot read --task-file $TASK_FILE" >&2; exit 2; }
   TASK_TEXT="$(cat "$TASK_FILE")"
@@ -326,11 +385,57 @@ fi
 
 REPO_REAL="$(realpath "$REPO_DIR")"
 FROZEN_PI_REAL="$(realpath -m "$HOME/pi-nixos")"
-if [[ "$REPO_REAL" == "$FROZEN_PI_REAL" && "$ALLOW_FROZEN" != "1" ]]; then
+if [[ "$REPO_REAL" == "$FROZEN_PI_REAL" && "$ALLOW_FROZEN" != "1" && "$PLAN_ONLY" != "1" ]]; then
   echo "ERROR: $REPO_REAL is your frozen portfolio piece. Use --repo ~/nixos (or pass --allow-frozen)." >&2
   exit 1
 fi
 [[ -d "$REPO_REAL/.git" ]] || { echo "ERROR: not a git repo: $REPO_REAL" >&2; exit 1; }
+
+MODELS_RAW="$(fetch_agy_models)"
+
+# Plan-only mode: run read-only --mode plan (e.g. --tier carbon --plan-only) and exit cleanly.
+if [[ "$PLAN_ONLY" == "1" ]]; then
+  ACTIVE_PLAN_TIER="${PLAN_TIER:-$TIER}"
+  if ! RES_PLAN="$(resolve_tier_model "$ACTIVE_PLAN_TIER" "$EXPLICIT_MODEL" "$ALLOW_EXPENSIVE" "$MODELS_RAW")"; then
+    IFS=$'\t' read -r _ _ PLAN_ERR <<< "$RES_PLAN"
+    echo "ERROR: [model-resolver] ${PLAN_ERR:-failed to resolve plan tier '$ACTIVE_PLAN_TIER'}" >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r PLAN_MODEL PLAN_STATUS PLAN_NOTE <<< "$RES_PLAN"
+  if [[ "$PLAN_STATUS" != "OK" ]]; then
+    echo "WARNING: [model-resolver] $PLAN_NOTE" >&2
+  fi
+  cd "$REPO_REAL"
+  echo "==> [agent-code-run --plan-only] repo=$REPO_REAL tier=$ACTIVE_PLAN_TIER model=$PLAN_MODEL"
+  TMP_DIR="$(mktemp -d /tmp/agent_code_plan.XXXXXX)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  PLAN_PROMPT="$TMP_DIR/plan_prompt.md"
+  cat > "$PLAN_PROMPT" << EOF
+You are in read-only PLANNING mode for \`$REPO_REAL\`. Do NOT edit files, commit, push, or run destructive commands.
+Produce a concise, concrete, file-by-file implementation plan covering:
+1. Exact files to touch and why.
+2. Interface / contract invariants and edge cases.
+3. Exact verification commands to run.
+
+### Task
+$TASK_TEXT
+EOF
+  PLAN_ARGS=(--mode plan --model "$PLAN_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC")
+  if [[ -n "$AGY_EFFORT" && "$PLAN_MODEL" != *orchestrator* ]]; then
+    PLAN_ARGS+=(--effort "$AGY_EFFORT")
+  fi
+  if [[ -n "$PLAN_OUT" ]]; then
+    agy-run "${PLAN_ARGS[@]}" < "$PLAN_PROMPT" | tee "$PLAN_OUT"
+    echo "==> Saved plan to $PLAN_OUT"
+  else
+    agy-run "${PLAN_ARGS[@]}" < "$PLAN_PROMPT"
+  fi
+  exit 0
+fi
+
+[[ -n "$BRANCH" ]] || { echo "ERROR: --branch is required (unless --plan-only or --doctor)" >&2; exit 2; }
+[[ "$BRANCH" != "main" && "$BRANCH" != "master" ]] || { echo "ERROR: refusing to work on $BRANCH" >&2; exit 2; }
+[[ -n "$PR_TITLE" ]] || { echo "ERROR: --title is required (unless --plan-only or --doctor)" >&2; exit 2; }
 
 FILE_COUNT=0
 if [[ -n "$TARGET_FILES" ]]; then
@@ -341,6 +446,8 @@ fi
 EFFECTIVE_BACKEND="$BACKEND"
 if [[ "$TIER" == "local" ]]; then
   EFFECTIVE_BACKEND="qwen4"
+elif [[ "$TIER" == "carbon" || "$TIER" == "carbon-high" ]]; then
+  EFFECTIVE_BACKEND="agy"
 elif [[ "$BACKEND" == "auto" ]]; then
   if [[ "$FILE_COUNT" -ge 1 && "$FILE_COUNT" -le 2 ]] && arbiter_idle; then
     EFFECTIVE_BACKEND="qwen4"
@@ -349,14 +456,20 @@ elif [[ "$BACKEND" == "auto" ]]; then
   fi
 fi
 
-MODELS_RAW="$(fetch_agy_models)"
-IFS=$'\t' read -r AGY_MODEL MODEL_STATUS MODEL_NOTE <<< "$(resolve_tier_model "$TIER" "$EXPLICIT_MODEL" "$MODELS_RAW")"
+RESOLVE_EXEC_TIER="$TIER"
+[[ "$RESOLVE_EXEC_TIER" == "local" ]] && RESOLVE_EXEC_TIER="high"
+if ! RES_EXEC="$(resolve_tier_model "$RESOLVE_EXEC_TIER" "$EXPLICIT_MODEL" "$ALLOW_EXPENSIVE" "$MODELS_RAW")"; then
+  IFS=$'\t' read -r _ _ EXEC_ERR <<< "$RES_EXEC"
+  echo "ERROR: [model-resolver] ${EXEC_ERR:-failed to resolve tier '$RESOLVE_EXEC_TIER'}" >&2
+  exit 1
+fi
+IFS=$'\t' read -r AGY_MODEL MODEL_STATUS MODEL_NOTE <<< "$RES_EXEC"
 if [[ "$MODEL_STATUS" != "OK" ]]; then
   echo "WARNING: [model-resolver] $MODEL_NOTE" >&2
 fi
 
 cd "$REPO_REAL"
-echo "==> [agent-code-run] repo=$REPO_REAL branch=$BRANCH backend=$EFFECTIVE_BACKEND tier=$TIER model=$AGY_MODEL"
+echo "==> [agent-code-run] repo=$REPO_REAL branch=$BRANCH backend=$EFFECTIVE_BACKEND tier=$TIER model=$AGY_MODEL${PLAN_TIER:+ plan_tier=$PLAN_TIER}"
 
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "ERROR: $REPO_REAL has uncommitted changes; clean or stash them first." >&2
@@ -378,6 +491,35 @@ fi
 TMP_DIR="$(mktemp -d /tmp/agent_code_run.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+GENERATED_PLAN=""
+if [[ -n "$PLAN_TIER" && "$EFFECTIVE_BACKEND" != "qwen4" ]]; then
+  if ! RES_PLAN="$(resolve_tier_model "$PLAN_TIER" "" "$ALLOW_EXPENSIVE" "$MODELS_RAW")"; then
+    IFS=$'\t' read -r _ _ PLAN_ERR <<< "$RES_PLAN"
+    echo "ERROR: [model-resolver] ${PLAN_ERR:-failed to resolve --plan-tier '$PLAN_TIER'}" >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r PLAN_MODEL PLAN_STATUS PLAN_NOTE <<< "$RES_PLAN"
+  if [[ "$PLAN_STATUS" != "OK" ]]; then
+    echo "WARNING: [model-resolver] (plan) $PLAN_NOTE" >&2
+  fi
+  PLAN_PROMPT="$TMP_DIR/plan_prompt.md"
+  PLAN_RESULT="$TMP_DIR/plan_output.md"
+  cat > "$PLAN_PROMPT" << EOF
+You are in read-only PLANNING mode for \`$REPO_REAL\` (branch \`$BRANCH\`). Do NOT edit files, commit, or push.
+Produce a concise, concrete, file-by-file implementation plan (exact files, interfaces/invariants, edge cases, verification steps) for the execution agent to follow.
+
+### Task
+$TASK_TEXT
+EOF
+  echo "==> Stage 1/2: Planning with --plan-tier $PLAN_TIER (model=$PLAN_MODEL)..."
+  agy-run --mode plan --model "$PLAN_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC" < "$PLAN_PROMPT" > "$PLAN_RESULT"
+  GENERATED_PLAN="$(cat "$PLAN_RESULT")"
+  if [[ -n "$PLAN_OUT" ]]; then
+    cp "$PLAN_RESULT" "$PLAN_OUT"
+    echo "==> Saved plan to $PLAN_OUT"
+  fi
+fi
+
 PROMPT_OUT="$TMP_DIR/prompt.md"
 cat > "$PROMPT_OUT" << EOF
 You are executing a scoped software engineering task in \`$REPO_REAL\` on feature branch \`$BRANCH\`.
@@ -394,13 +536,28 @@ You are executing a scoped software engineering task in \`$REPO_REAL\` on featur
 $TASK_TEXT
 EOF
 
+if [[ -n "$GENERATED_PLAN" ]]; then
+  printf '\n### Approved Implementation Plan (from --plan-tier %s)\n%s\n' "$PLAN_TIER" "$GENERATED_PLAN" >> "$PROMPT_OUT"
+fi
+
 if [[ -n "$CHECK_CMD" ]]; then
   printf '\n### Verification Command\nRun and verify: `%s`\n' "$CHECK_CMD" >> "$PROMPT_OUT"
 fi
 
 if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
-  IFS=$'\t' read -r PLAN_SLUG _ _ <<< "$(resolve_tier_model "medium" "" "$MODELS_RAW")"
-  IFS=$'\t' read -r RESCUE_SLUG _ _ <<< "$(resolve_tier_model "high" "" "$MODELS_RAW")"
+  QWEN_PLAN_TIER="${PLAN_TIER:-medium}"
+  if ! RES_QPLAN="$(resolve_tier_model "$QWEN_PLAN_TIER" "" "$ALLOW_EXPENSIVE" "$MODELS_RAW")"; then
+    IFS=$'\t' read -r _ _ QPLAN_ERR <<< "$RES_QPLAN"
+    echo "ERROR: [model-resolver] ${QPLAN_ERR:-failed to resolve qwen4 plan tier '$QWEN_PLAN_TIER'}" >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r PLAN_SLUG _ _ <<< "$RES_QPLAN"
+  if ! RES_QRESCUE="$(resolve_tier_model "high" "" "0" "$MODELS_RAW")"; then
+    IFS=$'\t' read -r _ _ QRESCUE_ERR <<< "$RES_QRESCUE"
+    echo "ERROR: [model-resolver] ${QRESCUE_ERR:-failed to resolve qwen4 rescue tier}" >&2
+    exit 1
+  fi
+  IFS=$'\t' read -r RESCUE_SLUG _ _ <<< "$RES_QRESCUE"
   echo "==> Running staged-coder (local qwen4; plan=$PLAN_SLUG rescue=$RESCUE_SLUG)..."
   AGY_PLAN_MODEL="$PLAN_SLUG" \
   AGY_RESCUE_MODEL="$RESCUE_SLUG" \
@@ -515,7 +672,7 @@ if [[ "$DRY_RUN" != "1" ]]; then
     PR_URL="$(gh pr view "$BRANCH" --json url -q .url)"
     echo "==> Updated existing PR: $PR_URL"
   else
-    PR_URL="$(gh pr create --draft --base main --head "$BRANCH" --title "$PR_TITLE" --body "Automated Draft PR via agent-code-run (caller: $CALLER, backend: $EFFECTIVE_BACKEND, tier: $TIER, model: $AGY_MODEL).")"
+    PR_URL="$(gh pr create --draft --base main --head "$BRANCH" --title "$PR_TITLE" --body "Automated Draft PR via agent-code-run (caller: $CALLER, backend: $EFFECTIVE_BACKEND, tier: $TIER${PLAN_TIER:+, plan_tier: $PLAN_TIER}, model: $AGY_MODEL).")"
     echo "==> Draft PR created: $PR_URL"
   fi
 fi
