@@ -1,0 +1,8 @@
+{
+  "trustedWorkspaces": [
+    "C:\\WINDOWS\\system32"
+  ],
+  "model": "Orchestrator (Neon)",
+  "toolPermission": "always-proceed",
+  "enableTerminalSandbox": false
+}

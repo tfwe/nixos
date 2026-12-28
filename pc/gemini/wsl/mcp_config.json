@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "supermemory": {
+      "command": "/home/carlo/.local/bin/supermemory-mcp.py",
+      "args": [],
+      "disabled": false
+    }
+  }
+}

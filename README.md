@@ -10,6 +10,7 @@ Clean 2026 NixOS monorepo unifying the **Dell XPS 15 7590** (`xps`), **Desktop P
 - `hosts/` — Per-machine configs (`xps`, `pc`, `pc-wsl`, `xps-installer`).
 - `home/carlo/` — Modular Home Manager configs (`core`, `neovim`, `desktop`, `plasma-xps`, `plasma-pc`, `xps`, `pc`, `pc-wsl`).
 - `pkgs/` — Custom packages (`sweet-mars`).
+- `pc/` — Windows + WSL2 PC bootstrapper (`pc/bootstrap.sh`), `.gemini` config templates, and Windows Scheduled Task XML templates (`pc/windows/`).
 - `scripts/deploy.sh` — Build on the PC and push/activate closures over Tailscale (`nix run .#deploy -- <xps|pi|pc>`).
 
 ## Parallel NixOS-WSL Bootstrap (`pc-wsl`)
