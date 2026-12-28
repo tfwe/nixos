@@ -1,0 +1,37 @@
+# Unified Agent Operating Protocol (`tfwe/nixos`)
+
+Canonical single source of truth for all agents interacting with Carlo's infrastructure (**Gemini**, **Grok**, **Hermes**, **Antigravity**). Read this file—and run `agent-bus latest` plus `supermemory_search`—rather than relying on stale inline prompts.
+
+## 1. Host Topology & Repo Boundaries
+- **`pc` (`DESKTOP-A71PSK5`, WSL2 Ubuntu, `x86_64`, user `carlo`):** Unified build and control plane (`git`, `gh`, `pytest`, `nix eval`, `nix run .#deploy`, `agent-code-run`, `agent-bus`).
+- **`pi` (Raspberry Pi 4B, `aarch64`):** Declarative NixOS deploy target only. Never build Nix closures natively on `pi`.
+- **`xps` (Dell XPS 15 7590, NixOS KDE):** Laptop managed from `tfwe/nixos`.
+- **Active repo:** `~/nixos` (`tfwe/nixos`) owns both `pi/` and `xps`.
+- **Frozen portfolio piece:** `~/pi-nixos` (`tfwe/pi-nixos`) is strictly read-only. Never modify, commit to, or deploy from it.
+
+## 2. Unified Coding Pipeline (`scripts/agent-code-run`)
+- Chat/control agents act as **thin dispatchers** (avoid heavy multi-file editing inline to preserve quota and prevent drift).
+- Write a compact 6-key task envelope (`TASK`, `FACTS`, `PATHS`, `OUTPUT`, `CHECK`, `CEILING`) to `/tmp/task_<slug>.md` and launch `agent-code-run` **detached** via `swe_job_start`:
+  ```bash
+  agent-code-run --from <agent> --repo ~/nixos --branch feat/<slug> --files <csv> --title "feat: <summary>" --task-file /tmp/task_<slug>.md --check "<verify-cmd>"
+  ```
+- **Backend & model defaults:**
+  - Default `--backend auto` + `--model gemini-pro-orchestrator-neon`: uses Neon Orchestrator with Helium subagents upfront for clean first-pass diffs.
+  - Override with `--model gemini-4-neon-high` for dense single-file debugging, or pass `--files f1,f2` so `--backend auto` uses local `qwen4` (`llm-arbiter :8081`) when idle for small 1-2 file tasks (with `gemini-4-neon-high` rescue).
+- **Enforced guardrails:**
+  - Refuses `main`/`master`, refuses existing local branches unless `--reuse-branch` is passed, and blocks `~/pi-nixos`.
+  - Rejects stray/junk/secret files (`*.bak`, `*.tmp`, `*.log`, `.env*`, `edit_*.py`, `*:Zone.Identifier`, stray `flake.lock`), enforces `--files` scope when provided, and always opens a **Draft PR** (`gh pr create --draft`).
+
+## 3. Deploy & Security Boundaries
+- **PR-only:** Never push directly to `main` or force-push.
+- **Pi deploys:** Always run `nix run .#deploy -- pi test` before `nix run .#deploy -- pi switch`, always detached via `swe_job_start` (restarting Pi MCP services drops synchronous `swe_shell` calls), and **never** run `pi switch` or touch Tailscale/mounts/SOPS keys without explicit human approval.
+- **SOPS hygiene:** Never commit API keys, OAuth secrets, Tailscale `100.x.y.z` IPs, LAN IPs, `*.ts.net` hostnames, MACs, or personal data outside encrypted `pi/secrets/pi.yaml`.
+- **Messaging:** WhatsApp is strictly read-only; Gmail is draft-only.
+
+## 4. Cross-Agent Communication & Memory
+- **PC Handoff Bus (`scripts/agent-bus`):**
+  - Check recent code runs and handoff notes at task start: `agent-bus latest` (stored in `~/.local/state/agent-bus/`).
+  - Leave a handoff note for another agent: `agent-bus post --from <agent> --to <target|all> --topic "<topic>" --body "<summary + PR URL>"`.
+- **Shared Long-Term Memory (Supermemory):**
+  - Search before non-trivial work (`supermemory_search`); save durable outcomes, merged PRs, and architectural invariants (`supermemory_save`). Never save secrets or ephemeral logs.
+- **MCP Auth Durability:** Both `supermemory-mcp-http` and `wsl-swe-mcp-http` persist 10-year non-destructive OAuth tokens to disk on `pi`.

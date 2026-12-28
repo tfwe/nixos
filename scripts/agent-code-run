@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Unified coding & Draft-PR runner for all agents (Grok, Gemini, Hermes, Antigravity).
+# Default backend: agy Neon Orchestrator (gemini-pro-orchestrator-neon) with Helium subagents,
+# or optional sequential 1-file local qwen4 via staged-coder / llm-arbiter (:8081).
+# Writes a handoff summary to ~/.local/state/agent-bus/ on completion.
+
+for p in "/nix/var/nix/profiles/default/bin" "/usr/local/bin" "$HOME/bin" "$HOME/.local/bin"; do
+  case ":$PATH:" in
+    *":$p:"*) ;;
+    *) PATH="$p:$PATH" ;;
+  esac
+done
+export PATH
+
+if [[ -r "/etc/hermes-runner/staged-coder.env" ]]; then
+  # shellcheck disable=SC1091
+  source "/etc/hermes-runner/staged-coder.env"
+fi
+if [[ -n "${STAGED_CODER_AGY_BIN:-}" && -z "${AGY_RUN_AGY:-}" ]]; then
+  export AGY_RUN_AGY="$STAGED_CODER_AGY_BIN"
+fi
+
+REPO_DIR="${HOME}/nixos"
+BRANCH=""
+PR_TITLE=""
+TASK_TEXT=""
+TASK_FILE=""
+BACKEND="auto"
+AGY_MODEL="${AGENT_CODE_AGY_MODEL:-gemini-pro-orchestrator-neon}"
+AGY_EFFORT="${AGENT_CODE_AGY_EFFORT:-}"
+CHECK_CMD=""
+TIMEOUT_SEC="600"
+CALLER="agent"
+DRY_RUN="0"
+ALLOW_FROZEN="0"
+REUSE_BRANCH="0"
+ALLOW_EXTRA_FILES="0"
+ALLOW_LOCKFILE="0"
+TARGET_FILES=""
+
+usage() {
+  cat << 'EOF'
+Usage: agent-code-run --branch <feat/...> --title "<PR title>" (--task "<text>" | --task-file <path>) [options]
+
+Options:
+  --repo <dir>          Target git repo (default: ~/nixos; ~/pi-nixos is blocked by default)
+  --branch <name>       Fresh feature branch to cut from origin/main (refuses existing unless --reuse-branch)
+  --reuse-branch        Explicitly allow checking out and adding commits to an existing local branch
+  --title <text>        Commit & Draft PR title
+  --task <text>         Inline task description
+  --task-file <path>    Markdown/text file with full task envelope
+  --files <csv>         Comma-separated allowed repo-relative file paths (enforces scoped staging + --backend auto)
+  --allow-extra-files   Allow staging files outside --files (still blocks scratch/secret junk)
+  --allow-lockfile      Allow flake.lock changes to be staged (blocked by default to prevent churn)
+  --backend <mode>      auto | agy | qwen4 (default: auto)
+  --model <slug>        agy model (default: gemini-pro-orchestrator-neon; e.g. gemini-4-neon-high)
+  --effort <level>      agy effort (omitted automatically for *orchestrator* models)
+  --check <cmd>         Shell verification command to run before committing
+  --timeout <sec>       agy-run timeout in seconds (default: 600)
+  --from <agent>        Calling agent name for agent-bus log (e.g. grok, gemini, hermes)
+  --dry-run             Run edits & checks without committing, pushing, or opening a PR
+  --allow-frozen        Override the safety block on ~/pi-nixos
+  -h, --help            Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo) REPO_DIR="$2"; shift 2 ;;
+    --branch) BRANCH="$2"; shift 2 ;;
+    --reuse-branch) REUSE_BRANCH="1"; shift ;;
+    --title) PR_TITLE="$2"; shift 2 ;;
+    --task) TASK_TEXT="$2"; shift 2 ;;
+    --task-file) TASK_FILE="$2"; shift 2 ;;
+    --files) TARGET_FILES="$2"; shift 2 ;;
+    --allow-extra-files) ALLOW_EXTRA_FILES="1"; shift ;;
+    --allow-lockfile) ALLOW_LOCKFILE="1"; shift ;;
+    --backend) BACKEND="$2"; shift 2 ;;
+    --model) AGY_MODEL="$2"; shift 2 ;;
+    --effort) AGY_EFFORT="$2"; shift 2 ;;
+    --check) CHECK_CMD="$2"; shift 2 ;;
+    --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+    --from) CALLER="$2"; shift 2 ;;
+    --dry-run) DRY_RUN="1"; shift ;;
+    --allow-frozen) ALLOW_FROZEN="1"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[[ -n "$BRANCH" ]] || { echo "ERROR: --branch is required" >&2; exit 2; }
+[[ "$BRANCH" != "main" && "$BRANCH" != "master" ]] || { echo "ERROR: refusing to work on $BRANCH" >&2; exit 2; }
+[[ -n "$PR_TITLE" ]] || { echo "ERROR: --title is required" >&2; exit 2; }
+
+if [[ -n "$TASK_FILE" ]]; then
+  [[ -r "$TASK_FILE" ]] || { echo "ERROR: cannot read --task-file $TASK_FILE" >&2; exit 2; }
+  TASK_TEXT="$(cat "$TASK_FILE")"
+fi
+[[ -n "$TASK_TEXT" ]] || { echo "ERROR: --task or --task-file is required" >&2; exit 2; }
+
+REPO_REAL="$(realpath "$REPO_DIR")"
+FROZEN_PI_REAL="$(realpath -m "$HOME/pi-nixos")"
+if [[ "$REPO_REAL" == "$FROZEN_PI_REAL" && "$ALLOW_FROZEN" != "1" ]]; then
+  echo "ERROR: $REPO_REAL is your frozen portfolio piece. Use --repo ~/nixos (or pass --allow-frozen)." >&2
+  exit 1
+fi
+[[ -d "$REPO_REAL/.git" ]] || { echo "ERROR: not a git repo: $REPO_REAL" >&2; exit 1; }
+
+FILE_COUNT=0
+if [[ -n "$TARGET_FILES" ]]; then
+  IFS=',' read -r -a _farr <<< "$TARGET_FILES"
+  FILE_COUNT="${#_farr[@]}"
+fi
+
+arbiter_idle() {
+  local health
+  health="$(curl -fsS --max-time 2 http://127.0.0.1:8081/health 2>/dev/null || true)"
+  [[ -n "$health" ]] || return 1
+  python3 - "$health" << 'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if d.get("gpu_busy") or d.get("status") not in (None, "ok", "healthy", "ready"):
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+EFFECTIVE_BACKEND="$BACKEND"
+if [[ "$BACKEND" == "auto" ]]; then
+  if [[ "$FILE_COUNT" -ge 1 && "$FILE_COUNT" -le 2 ]] && arbiter_idle; then
+    EFFECTIVE_BACKEND="qwen4"
+  else
+    EFFECTIVE_BACKEND="agy"
+  fi
+fi
+
+cd "$REPO_REAL"
+echo "==> [agent-code-run] repo=$REPO_REAL branch=$BRANCH backend=$EFFECTIVE_BACKEND model=$AGY_MODEL"
+
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "ERROR: $REPO_REAL has uncommitted changes; clean or stash them first." >&2
+  git status --short >&2
+  exit 1
+fi
+
+git fetch origin main
+if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  if [[ "$REUSE_BRANCH" != "1" ]]; then
+    echo "ERROR: local branch '$BRANCH' already exists. Pick a new branch name or pass --reuse-branch to continue it." >&2
+    exit 1
+  fi
+  git checkout "$BRANCH"
+else
+  git checkout -b "$BRANCH" origin/main
+fi
+
+TMP_DIR="$(mktemp -d /tmp/agent_code_run.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+PROMPT_OUT="$TMP_DIR/prompt.md"
+cat > "$PROMPT_OUT" << EOF
+You are executing a scoped software engineering task in \`$REPO_REAL\` on feature branch \`$BRANCH\`.
+
+### Guardrails
+- Edit ONLY the files required for this task. Keep diffs minimal, clean, UTF-8 encoded, with LF line endings.
+- If you are an Orchestrator model, lock interfaces upfront and delegate narrow 1-2 file worker packets (Helium) sequentially or in parallel, then audit every diff.
+- Place any temporary helper scripts in \`/tmp\` (never inside the repo).
+- Never commit, push, force-push, or run \`nixos-rebuild switch\`.
+- Never write secrets, API keys, Tailscale IPs, or \`*.ts.net\` hostnames into tracked files.
+- Clean up any \`__pycache__\` directories you create.
+
+### Task
+$TASK_TEXT
+EOF
+
+if [[ -n "$CHECK_CMD" ]]; then
+  printf '\n### Verification Command\nRun and verify: `%s`\n' "$CHECK_CMD" >> "$PROMPT_OUT"
+fi
+
+if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
+  echo "==> Running staged-coder (local qwen4 + Neon rescue fallback)..."
+  AGY_PLAN_MODEL="gemini-4-neon-medium" \
+  AGY_RESCUE_MODEL="gemini-4-neon-high" \
+  staged-coder --repo "$REPO_REAL" --branch "$BRANCH" --title "$PR_TITLE" --prompt-file "$PROMPT_OUT" --dry-run
+else
+  AGY_ARGS=(--mode accept-edits --model "$AGY_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC")
+  if [[ -n "$AGY_EFFORT" && "$AGY_MODEL" != *orchestrator* ]]; then
+    AGY_ARGS+=(--effort "$AGY_EFFORT")
+  fi
+  echo "==> Running agy-run ${AGY_ARGS[*]} ..."
+  agy-run "${AGY_ARGS[@]}" < "$PROMPT_OUT"
+fi
+
+# Clean stray __pycache__
+find "$REPO_REAL" -type d -name "__pycache__" -prune -exec rm -rf {} + 2>/dev/null || true
+
+if [[ -n "$CHECK_CMD" ]]; then
+  echo "==> Running verification gate: $CHECK_CMD"
+  bash -lc "$CHECK_CMD"
+fi
+
+STATUS_FILE="$TMP_DIR/git_status.txt"
+git status --porcelain -uall > "$STATUS_FILE"
+if [[ ! -s "$STATUS_FILE" ]]; then
+  echo "WARNING: No file changes were produced." >&2
+  exit 1
+fi
+
+# Hygiene & scope gate: refuse junk/secret/scratch artifacts and enforce --files allowlist when provided.
+STAGED_LIST="$TMP_DIR/staged_files.txt"
+python3 - "$STATUS_FILE" "$TARGET_FILES" "$ALLOW_EXTRA_FILES" "$ALLOW_LOCKFILE" "$STAGED_LIST" << 'PY'
+import fnmatch
+import sys
+from pathlib import Path
+
+status_lines = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+target_csv = sys.argv[2].strip()
+allow_extra = sys.argv[3] == "1"
+allow_lockfile = sys.argv[4] == "1"
+out_path = Path(sys.argv[5])
+
+JUNK_PATTERNS = (
+    "*.bak",
+    "*.orig",
+    "*.tmp",
+    "*.log",
+    "*:Zone.Identifier",
+    ".env",
+    ".env.*",
+    "*.env",
+    "edit_*.py",
+    "patch_*.py",
+    "tmp_*.py",
+    "__pycache__/*",
+    "*/__pycache__/*",
+)
+
+allowed = {p.strip().lstrip("./") for p in target_csv.split(",") if p.strip()} if target_csv else set()
+
+changed = []
+blocked_junk = []
+blocked_scope = []
+
+for line in status_lines:
+    if not line.strip():
+        continue
+    raw_path = line[3:].strip()
+    if " -> " in raw_path:
+        raw_path = raw_path.split(" -> ", 1)[1].strip()
+    path = raw_path.strip('"').lstrip("./")
+    changed.append(path)
+
+    name = Path(path).name
+    if any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(name, pat) for pat in JUNK_PATTERNS):
+        blocked_junk.append(path)
+        continue
+    if path == "flake.lock" and not allow_lockfile and path not in allowed:
+        blocked_junk.append(path + " (pass --allow-lockfile to include)")
+        continue
+    if allowed and not allow_extra and path not in allowed:
+        blocked_scope.append(path)
+
+if blocked_junk:
+    print("ERROR: Refusing to stage stray/junk/lockfile artifacts left by the coding agent:", file=sys.stderr)
+    for b in blocked_junk:
+        print(f"  - {b}", file=sys.stderr)
+    sys.exit(1)
+
+if blocked_scope:
+    print("ERROR: Agent modified/created files outside --files scope (pass --allow-extra-files to override):", file=sys.stderr)
+    for b in blocked_scope:
+        print(f"  - {b}", file=sys.stderr)
+    sys.exit(1)
+
+out_path.write_text("\n".join(changed) + "\n", encoding="utf-8")
+PY
+
+echo "==> Verified changed files:"
+cat "$STAGED_LIST"
+DIFF_STAT="$(git diff --stat)"
+echo "==> Diff summary:"
+printf '%s\n' "$DIFF_STAT"
+
+PR_URL="(dry-run)"
+if [[ "$DRY_RUN" != "1" ]]; then
+  while IFS= read -r rel_file; do
+    [[ -n "$rel_file" ]] && git add -- "$rel_file"
+  done < "$STAGED_LIST"
+  git commit -m "$PR_TITLE"
+  git push -u origin "$BRANCH"
+  if gh pr view "$BRANCH" >/dev/null 2>&1; then
+    PR_URL="$(gh pr view "$BRANCH" --json url -q .url)"
+    echo "==> Updated existing PR: $PR_URL"
+  else
+    PR_URL="$(gh pr create --draft --base main --head "$BRANCH" --title "$PR_TITLE" --body "Automated Draft PR via agent-code-run (caller: $CALLER, backend: $EFFECTIVE_BACKEND, model: $AGY_MODEL).")"
+    echo "==> Draft PR created: $PR_URL"
+  fi
+fi
+
+if command -v agent-bus >/dev/null 2>&1; then
+  agent-bus record-run \
+    --from "$CALLER" \
+    --repo "$REPO_REAL" \
+    --branch "$BRANCH" \
+    --backend "$EFFECTIVE_BACKEND" \
+    --model "$AGY_MODEL" \
+    --title "$PR_TITLE" \
+    --pr-url "$PR_URL" \
+    --diff-stat "$DIFF_STAT" || true
+fi
