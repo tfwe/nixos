@@ -2,8 +2,8 @@
 set -euo pipefail
 
 # Unified coding & Draft-PR runner for all agents (Grok, Gemini, Hermes, Antigravity).
-# Default backend: agy Neon Orchestrator (gemini-pro-orchestrator-neon) with Helium subagents,
-# or optional sequential 1-file local qwen4 via staged-coder / llm-arbiter (:8081).
+# Resolves live backend model slugs dynamically by capability tier so vendor slug
+# renames/deprecations never break prompts, skills, or unattended runs.
 # Writes a handoff summary to ~/.local/state/agent-bus/ on completion.
 
 for p in "/nix/var/nix/profiles/default/bin" "/usr/local/bin" "$HOME/bin" "$HOME/.local/bin"; do
@@ -22,13 +22,16 @@ if [[ -n "${STAGED_CODER_AGY_BIN:-}" && -z "${AGY_RUN_AGY:-}" ]]; then
   export AGY_RUN_AGY="$STAGED_CODER_AGY_BIN"
 fi
 
+AGY_BIN="${AGY_RUN_AGY:-/mnt/c/Users/Carlo/AppData/Local/agy/bin/agy.exe}"
+
 REPO_DIR="${HOME}/nixos"
 BRANCH=""
 PR_TITLE=""
 TASK_TEXT=""
 TASK_FILE=""
 BACKEND="auto"
-AGY_MODEL="${AGENT_CODE_AGY_MODEL:-gemini-pro-orchestrator-neon}"
+TIER="${AGENT_CODE_TIER:-orchestrator}"
+EXPLICIT_MODEL="${AGENT_CODE_AGY_MODEL:-}"
 AGY_EFFORT="${AGENT_CODE_AGY_EFFORT:-}"
 CHECK_CMD=""
 TIMEOUT_SEC="600"
@@ -39,10 +42,14 @@ REUSE_BRANCH="0"
 ALLOW_EXTRA_FILES="0"
 ALLOW_LOCKFILE="0"
 TARGET_FILES=""
+DOCTOR_MODE="0"
+POST_ALERT="0"
 
 usage() {
   cat << 'EOF'
-Usage: agent-code-run --branch <feat/...> --title "<PR title>" (--task "<text>" | --task-file <path>) [options]
+Usage:
+  agent-code-run --branch <feat/...> --title "<PR title>" (--task "<text>" | --task-file <path>) [options]
+  agent-code-run --doctor [--post-alert]
 
 Options:
   --repo <dir>          Target git repo (default: ~/nixos; ~/pi-nixos is blocked by default)
@@ -55,13 +62,16 @@ Options:
   --allow-extra-files   Allow staging files outside --files (still blocks scratch/secret junk)
   --allow-lockfile      Allow flake.lock changes to be staged (blocked by default to prevent churn)
   --backend <mode>      auto | agy | qwen4 (default: auto)
-  --model <slug>        agy model (default: gemini-pro-orchestrator-neon; e.g. gemini-4-neon-high)
+  --tier <tier>         orchestrator | high | medium | fast | local (default: orchestrator)
+  --model <slug>        Explicit agy model override (validated against live `agy models`; falls back to --tier if retired)
   --effort <level>      agy effort (omitted automatically for *orchestrator* models)
   --check <cmd>         Shell verification command to run before committing
   --timeout <sec>       agy-run timeout in seconds (default: 600)
-  --from <agent>        Calling agent name for agent-bus log (e.g. grok, gemini, hermes)
+  --from <agent>        Calling agent name for agent-bus log (e.g. grok, gemini, hermes, agy)
   --dry-run             Run edits & checks without committing, pushing, or opening a PR
   --allow-frozen        Override the safety block on ~/pi-nixos
+  --doctor              Run stack health & model-slug drift checks and exit
+  --post-alert          With --doctor, post a warning to agent-bus if drift or failures are detected
   -h, --help            Show this help
 EOF
 }
@@ -78,17 +88,231 @@ while [[ $# -gt 0 ]]; do
     --allow-extra-files) ALLOW_EXTRA_FILES="1"; shift ;;
     --allow-lockfile) ALLOW_LOCKFILE="1"; shift ;;
     --backend) BACKEND="$2"; shift 2 ;;
-    --model) AGY_MODEL="$2"; shift 2 ;;
+    --tier) TIER="$2"; shift 2 ;;
+    --model) EXPLICIT_MODEL="$2"; shift 2 ;;
     --effort) AGY_EFFORT="$2"; shift 2 ;;
     --check) CHECK_CMD="$2"; shift 2 ;;
     --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
     --from) CALLER="$2"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift ;;
     --allow-frozen) ALLOW_FROZEN="1"; shift ;;
+    --doctor) DOCTOR_MODE="1"; shift ;;
+    --post-alert) POST_ALERT="1"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Ranked preference lists per capability tier (single seam for vendor slug churn).
+# Returns "<resolved_slug>\t<status>\t<note>" via Python against live `agy models`.
+fetch_agy_models() {
+  if [[ -x "$AGY_BIN" ]]; then
+    timeout 15 "$AGY_BIN" models 2>/dev/null || true
+  fi
+}
+
+resolve_tier_model() {
+  local tier="$1"
+  local explicit="$2"
+  local models_raw="$3"
+  python3 - "$tier" "$explicit" "$models_raw" << 'PY'
+import sys
+
+tier = sys.argv[1].strip().lower()
+explicit = sys.argv[2].strip()
+raw = sys.argv[3]
+
+PREFS = {
+    "orchestrator": [
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-4-neon-high",
+        "claude-opus-5-5-high",
+        "gemini-4-carbon-high",
+    ],
+    "high": [
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "claude-opus-5-5-high",
+        "gemini-4-carbon-high",
+        "gemini-pro-orchestrator-neon",
+    ],
+    "medium": [
+        "gemini-4-neon-medium",
+        "claude-sonnet-5-5-medium",
+        "gemini-4-carbon-medium",
+        "gemini-helium-medium",
+    ],
+    "fast": [
+        "gemini-helium-medium",
+        "gemini-helium-high",
+        "claude-sonnet-5-5-low",
+        "gemini-4-hydrogen-medium",
+    ],
+}
+
+if tier not in PREFS:
+    tier = "orchestrator"
+
+available = []
+for line in raw.splitlines():
+    line = line.strip()
+    if not line or line.lower().startswith("fetching "):
+        continue
+    slug = line.split()[0]
+    if "-" in slug and slug not in available:
+        available.append(slug)
+
+prefs = PREFS[tier]
+primary = prefs[0]
+
+if not available:
+    chosen = explicit or primary
+    print(f"{chosen}\tWARN\tlive `agy models` unavailable; using static default {chosen}")
+    sys.exit(0)
+
+if explicit:
+    if explicit in available:
+        print(f"{explicit}\tOK\texplicit override verified live")
+        sys.exit(0)
+    # Explicit slug retired: fall through to tier resolution with warning
+    note_prefix = f"explicit model '{explicit}' not in live `agy models`; "
+else:
+    note_prefix = ""
+
+for idx, cand in enumerate(prefs):
+    if cand in available:
+        if idx == 0 and not note_prefix:
+            print(f"{cand}\tOK\tprimary tier '{tier}' slug verified live")
+        else:
+            print(f"{cand}\tWARN\t{note_prefix}primary '{primary}' missing; fell back to '{cand}'")
+        sys.exit(0)
+
+# Pattern fallback if an entire generation was renamed
+if tier == "orchestrator":
+    pat_matches = [s for s in available if "orchestrator" in s] or [s for s in available if s.endswith("-high")]
+elif tier == "high":
+    pat_matches = [s for s in available if s.endswith("-high") or s.endswith("-xhigh")]
+elif tier == "medium":
+    pat_matches = [s for s in available if s.endswith("-medium")]
+else:
+    pat_matches = [s for s in available if "helium" in s or s.endswith("-low") or s.endswith("-medium")]
+
+chosen = pat_matches[0] if pat_matches else available[0]
+print(f"{chosen}\tWARN\t{note_prefix}all ranked '{tier}' slugs missing; pattern-matched '{chosen}'")
+PY
+}
+
+arbiter_idle() {
+  local health
+  health="$(curl -fsS --max-time 2 http://127.0.0.1:8081/health 2>/dev/null || true)"
+  [[ -n "$health" ]] || return 1
+  python3 - "$health" << 'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+if d.get("gpu_busy") or d.get("status") not in (None, "ok", "healthy", "ready"):
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+run_doctor() {
+  local fails=0
+  local warns=0
+  local alerts=()
+
+  echo "==> [agent-code-run --doctor] Checking unified agent stack..."
+
+  if [[ -x "$AGY_BIN" ]]; then
+    echo "  [OK]   agy binary: $AGY_BIN"
+  else
+    echo "  [FAIL] agy binary missing or not executable: $AGY_BIN"
+    fails=$((fails + 1))
+    alerts+=("agy binary missing at $AGY_BIN")
+  fi
+
+  local models_raw
+  models_raw="$(fetch_agy_models)"
+  for t in orchestrator high medium fast; do
+    local res slug status note
+    res="$(resolve_tier_model "$t" "" "$models_raw")"
+    IFS=$'\t' read -r slug status note <<< "$res"
+    if [[ "$status" == "OK" ]]; then
+      echo "  [OK]   tier=$t -> $slug"
+    else
+      echo "  [WARN] tier=$t -> $slug ($note)"
+      warns=$((warns + 1))
+      alerts+=("tier=$t drifted -> $slug ($note)")
+    fi
+  done
+
+  if arbiter_idle; then
+    echo "  [OK]   local llm-arbiter (:8081): idle/ready"
+  else
+    echo "  [INFO] local llm-arbiter (:8081): offline or busy (agy remains primary)"
+  fi
+
+  local mcp_py="$HOME/.local/bin/supermemory-mcp.py"
+  if [[ -x "$mcp_py" ]]; then
+    local mcp_resp
+    mcp_resp="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"doctor","version":"1.0"}}}\n' | timeout 10 "$mcp_py" 2>/dev/null || true)"
+    if [[ "$mcp_resp" == *'"local-supermemory"'* ]]; then
+      echo "  [OK]   Supermemory MCP: responded to initialize"
+    else
+      echo "  [FAIL] Supermemory MCP did not respond cleanly ($mcp_py)"
+      fails=$((fails + 1))
+      alerts+=("Supermemory MCP probe failed")
+    fi
+  else
+    echo "  [FAIL] Supermemory MCP script missing: $mcp_py"
+    fails=$((fails + 1))
+    alerts+=("Supermemory MCP script missing")
+  fi
+
+  for link_name in agent-code-run agent-bus; do
+    local target
+    target="$(readlink -f "$HOME/bin/$link_name" 2>/dev/null || true)"
+    if [[ "$target" == "$HOME/nixos/scripts/$link_name" ]]; then
+      echo "  [OK]   ~/bin/$link_name -> $target"
+    else
+      echo "  [WARN] ~/bin/$link_name points to '${target:-missing}' (expected $HOME/nixos/scripts/$link_name)"
+      warns=$((warns + 1))
+      alerts+=("~/bin/$link_name symlink mismatch")
+    fi
+  done
+
+  for cfg in \
+    "/mnt/c/Users/Carlo/.gemini/GEMINI.md" \
+    "$HOME/.gemini/GEMINI.md" \
+    "/mnt/c/Users/Carlo/.gemini/config/mcp_config.json" \
+    "$HOME/.gemini/config/mcp_config.json" \
+    "$HOME/nixos/AGENTS.md"; do
+    if [[ -s "$cfg" ]]; then
+      echo "  [OK]   config present: $cfg"
+    else
+      echo "  [WARN] config missing or empty: $cfg"
+      warns=$((warns + 1))
+      alerts+=("missing config: $cfg")
+    fi
+  done
+
+  echo "==> Doctor summary: fails=$fails warns=$warns"
+  if [[ "$POST_ALERT" == "1" && ( "$fails" -gt 0 || "$warns" -gt 0 ) ]] && command -v agent-bus >/dev/null 2>&1; then
+    local summary
+    summary="$(IFS='; '; echo "${alerts[*]}")"
+    agent-bus post --from doctor --to all --topic "stack-drift-alert" --body "agent-code-run --doctor detected fails=$fails warns=$warns: $summary" || true
+  fi
+
+  [[ "$fails" -eq 0 ]]
+}
+
+if [[ "$DOCTOR_MODE" == "1" ]]; then
+  run_doctor
+  exit $?
+fi
 
 [[ -n "$BRANCH" ]] || { echo "ERROR: --branch is required" >&2; exit 2; }
 [[ "$BRANCH" != "main" && "$BRANCH" != "master" ]] || { echo "ERROR: refusing to work on $BRANCH" >&2; exit 2; }
@@ -114,24 +338,10 @@ if [[ -n "$TARGET_FILES" ]]; then
   FILE_COUNT="${#_farr[@]}"
 fi
 
-arbiter_idle() {
-  local health
-  health="$(curl -fsS --max-time 2 http://127.0.0.1:8081/health 2>/dev/null || true)"
-  [[ -n "$health" ]] || return 1
-  python3 - "$health" << 'PY'
-import json, sys
-try:
-    d = json.loads(sys.argv[1])
-except Exception:
-    sys.exit(1)
-if d.get("gpu_busy") or d.get("status") not in (None, "ok", "healthy", "ready"):
-    sys.exit(1)
-sys.exit(0)
-PY
-}
-
 EFFECTIVE_BACKEND="$BACKEND"
-if [[ "$BACKEND" == "auto" ]]; then
+if [[ "$TIER" == "local" ]]; then
+  EFFECTIVE_BACKEND="qwen4"
+elif [[ "$BACKEND" == "auto" ]]; then
   if [[ "$FILE_COUNT" -ge 1 && "$FILE_COUNT" -le 2 ]] && arbiter_idle; then
     EFFECTIVE_BACKEND="qwen4"
   else
@@ -139,8 +349,14 @@ if [[ "$BACKEND" == "auto" ]]; then
   fi
 fi
 
+MODELS_RAW="$(fetch_agy_models)"
+IFS=$'\t' read -r AGY_MODEL MODEL_STATUS MODEL_NOTE <<< "$(resolve_tier_model "$TIER" "$EXPLICIT_MODEL" "$MODELS_RAW")"
+if [[ "$MODEL_STATUS" != "OK" ]]; then
+  echo "WARNING: [model-resolver] $MODEL_NOTE" >&2
+fi
+
 cd "$REPO_REAL"
-echo "==> [agent-code-run] repo=$REPO_REAL branch=$BRANCH backend=$EFFECTIVE_BACKEND model=$AGY_MODEL"
+echo "==> [agent-code-run] repo=$REPO_REAL branch=$BRANCH backend=$EFFECTIVE_BACKEND tier=$TIER model=$AGY_MODEL"
 
 if [[ -n "$(git status --porcelain)" ]]; then
   echo "ERROR: $REPO_REAL has uncommitted changes; clean or stash them first." >&2
@@ -168,7 +384,7 @@ You are executing a scoped software engineering task in \`$REPO_REAL\` on featur
 
 ### Guardrails
 - Edit ONLY the files required for this task. Keep diffs minimal, clean, UTF-8 encoded, with LF line endings.
-- If you are an Orchestrator model, lock interfaces upfront and delegate narrow 1-2 file worker packets (Helium) sequentially or in parallel, then audit every diff.
+- If you are an Orchestrator model, lock interfaces upfront and delegate narrow 1-2 file worker packets sequentially or in parallel, then audit every diff.
 - Place any temporary helper scripts in \`/tmp\` (never inside the repo).
 - Never commit, push, force-push, or run \`nixos-rebuild switch\`.
 - Never write secrets, API keys, Tailscale IPs, or \`*.ts.net\` hostnames into tracked files.
@@ -183,9 +399,11 @@ if [[ -n "$CHECK_CMD" ]]; then
 fi
 
 if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
-  echo "==> Running staged-coder (local qwen4 + Neon rescue fallback)..."
-  AGY_PLAN_MODEL="gemini-4-neon-medium" \
-  AGY_RESCUE_MODEL="gemini-4-neon-high" \
+  IFS=$'\t' read -r PLAN_SLUG _ _ <<< "$(resolve_tier_model "medium" "" "$MODELS_RAW")"
+  IFS=$'\t' read -r RESCUE_SLUG _ _ <<< "$(resolve_tier_model "high" "" "$MODELS_RAW")"
+  echo "==> Running staged-coder (local qwen4; plan=$PLAN_SLUG rescue=$RESCUE_SLUG)..."
+  AGY_PLAN_MODEL="$PLAN_SLUG" \
+  AGY_RESCUE_MODEL="$RESCUE_SLUG" \
   staged-coder --repo "$REPO_REAL" --branch "$BRANCH" --title "$PR_TITLE" --prompt-file "$PROMPT_OUT" --dry-run
 else
   AGY_ARGS=(--mode accept-edits --model "$AGY_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC")
@@ -297,7 +515,7 @@ if [[ "$DRY_RUN" != "1" ]]; then
     PR_URL="$(gh pr view "$BRANCH" --json url -q .url)"
     echo "==> Updated existing PR: $PR_URL"
   else
-    PR_URL="$(gh pr create --draft --base main --head "$BRANCH" --title "$PR_TITLE" --body "Automated Draft PR via agent-code-run (caller: $CALLER, backend: $EFFECTIVE_BACKEND, model: $AGY_MODEL).")"
+    PR_URL="$(gh pr create --draft --base main --head "$BRANCH" --title "$PR_TITLE" --body "Automated Draft PR via agent-code-run (caller: $CALLER, backend: $EFFECTIVE_BACKEND, tier: $TIER, model: $AGY_MODEL).")"
     echo "==> Draft PR created: $PR_URL"
   fi
 fi
