@@ -121,6 +121,10 @@ def load_config_from_env() -> ServerConfig:
         oauth_client_secret=(os.environ.get("SUPERMEMORY_MCP_OAUTH_CLIENT_SECRET") or "").strip(),
         token_ttl_seconds=_parse_int_env("SUPERMEMORY_MCP_TOKEN_TTL_SECONDS", 3600),
         code_ttl_seconds=_parse_int_env("SUPERMEMORY_MCP_CODE_TTL_SECONDS", 300),
+        oauth_state_path=(os.environ.get("SUPERMEMORY_MCP_OAUTH_STATE_FILE") or "").strip(),
+        refresh_ttl_seconds=_parse_int_env(
+            "SUPERMEMORY_MCP_REFRESH_TTL_SECONDS", 180 * 86_400
+        ),
         extra_subpath_discovery=_parse_extra_subpath_discovery(
             os.environ.get("SUPERMEMORY_MCP_EXTRA_SUBPATH_DISCOVERY") or ""
         ),
@@ -589,6 +593,8 @@ def main(argv: list[str] | None = None) -> int:
         oauth_client_secret=base_cfg.oauth_client_secret,
         token_ttl_seconds=base_cfg.token_ttl_seconds,
         code_ttl_seconds=base_cfg.code_ttl_seconds,
+        oauth_state_path=base_cfg.oauth_state_path,
+        refresh_ttl_seconds=base_cfg.refresh_ttl_seconds,
         extra_subpath_discovery=base_cfg.extra_subpath_discovery,
         default_scope=base_cfg.default_scope,
         internal_bearer_token=base_cfg.internal_bearer_token,

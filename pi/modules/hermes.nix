@@ -67,6 +67,24 @@ let
     exec ${pkgs.openssh}/bin/ssh -F ${config.sops.templates."hermes-ssh-config".path} wsl -- "$quoted_cmd"
   '';
 
+  # Shell on the PC WSL2 host as user `carlo`, with detached background jobs and
+  # logs. Unlike wsl-run this is not limited to allowlisted verbs. It uses the
+  # same pinned host key and Pi SSH key, via the `wsl-carlo` alias below.
+  # The PC must authorize that key for `carlo` without a forced command.
+  pcShell = pkgs.writeShellApplication {
+    name = "pc-shell";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.openssh
+    ];
+    text =
+      ''
+        PC_SHELL_REMOTE_SCRIPT=${../scripts/pc-shell-remote.sh}
+        PC_SHELL_SSH_CONFIG=${config.sops.templates."hermes-ssh-config".path}
+      ''
+      + builtins.readFile ../scripts/pc-shell.sh;
+  };
+
   # Issue #60 (D-24): Kernel-level systemd mount-namespace sandboxing for
   # Hermes runtime daemons. Everything except /var/lib/hermes (and PrivateTmp)
   # is read-only; /home, /root, and /run/user are completely hidden.
@@ -83,7 +101,7 @@ let
 
 in
 {
-  environment.systemPackages = [ hermesPkg localLlmStatus wslRun ];
+  environment.systemPackages = [ hermesPkg localLlmStatus wslRun pcShell ];
 
   nix.registry.nixpkgs.flake = inputs.nixpkgs;
 
@@ -170,6 +188,19 @@ in
         HostName ${config.sops.placeholder.pc_tailscale_ip}
         Port ${config.sops.placeholder.pc_ssh_port}
         User hermes-runner
+        IdentityFile ${config.sops.secrets.hermes_wsl_ssh_key.path}
+        IdentitiesOnly yes
+        BatchMode yes
+        ConnectTimeout 10
+        ServerAliveInterval 30
+        ServerAliveCountMax 3
+        StrictHostKeyChecking yes
+        UserKnownHostsFile ${config.sops.templates."hermes-ssh-known-hosts".path}
+
+      Host wsl-carlo
+        HostName ${config.sops.placeholder.pc_tailscale_ip}
+        Port ${config.sops.placeholder.pc_ssh_port}
+        User carlo
         IdentityFile ${config.sops.secrets.hermes_wsl_ssh_key.path}
         IdentitiesOnly yes
         BatchMode yes

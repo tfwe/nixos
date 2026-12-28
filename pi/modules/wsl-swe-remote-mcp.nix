@@ -55,6 +55,7 @@ in
           "WSL_SWE_MCP_HOST=127.0.0.1"
           "WSL_SWE_MCP_PORT=6769"
           "WSL_SWE_MCP_WSL_RUN=/run/current-system/sw/bin/wsl-run"
+          "WSL_SWE_MCP_PC_SHELL=/run/current-system/sw/bin/pc-shell"
           "PYTHONPATH=${mcpCoreDir}"
           "PYTHONUNBUFFERED=1"
         ];

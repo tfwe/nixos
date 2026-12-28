@@ -11,6 +11,7 @@ Stdlib-only (Python 3.12+); zero external packages required.
 from __future__ import annotations
 
 import argparse
+import re
 import importlib.util
 import os
 import subprocess  # noqa: S404
@@ -72,6 +73,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 6769
 DEFAULT_BASE_PATH = ""
 DEFAULT_WSL_RUN_BIN = "/run/current-system/sw/bin/wsl-run"
+DEFAULT_PC_SHELL_BIN = "/run/current-system/sw/bin/pc-shell"
 DEFAULT_MAX_OUTPUT_BYTES = 16384
 DEFAULT_SCOPE = "mcp:swe"
 MAX_PATCH_BYTES = 262144
@@ -87,6 +89,11 @@ TOOL_CHECK = "swe_check"
 TOOL_STAGED_RUN = "swe_staged_run"
 TOOL_STAGED_JOB = "swe_staged_job"
 TOOL_GITHUB = "swe_github"
+TOOL_SHELL = "swe_shell"
+TOOL_JOB_START = "swe_job_start"
+TOOL_JOB = "swe_job"
+
+MAX_SHELL_COMMAND_BYTES = 65536
 
 _GITHUB_ACTIONS = (
     "commit",
@@ -108,6 +115,7 @@ class WslSweConfig(MCPHttpConfig):
     port: int = DEFAULT_PORT
     base_path: str = DEFAULT_BASE_PATH
     wsl_run_bin: str = DEFAULT_WSL_RUN_BIN
+    pc_shell_bin: str = DEFAULT_PC_SHELL_BIN
     max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES
     default_scope: str = DEFAULT_SCOPE
 
@@ -125,6 +133,8 @@ def load_config_from_env() -> WslSweConfig:
         base_path=(os.environ.get("WSL_SWE_MCP_BASE_PATH") or DEFAULT_BASE_PATH).strip(),
         wsl_run_bin=(os.environ.get("WSL_SWE_MCP_WSL_RUN") or DEFAULT_WSL_RUN_BIN).strip()
         or DEFAULT_WSL_RUN_BIN,
+        pc_shell_bin=(os.environ.get("WSL_SWE_MCP_PC_SHELL") or DEFAULT_PC_SHELL_BIN).strip()
+        or DEFAULT_PC_SHELL_BIN,
         oauth_client_id=(os.environ.get("WSL_SWE_MCP_OAUTH_CLIENT_ID") or "").strip(),
         oauth_client_secret=(os.environ.get("WSL_SWE_MCP_OAUTH_CLIENT_SECRET") or "").strip(),
         token_ttl_seconds=_parse_int_env("WSL_SWE_MCP_TOKEN_TTL_SECONDS", 3600),
@@ -486,6 +496,67 @@ def get_mcp_tools() -> list[dict[str, Any]]:
                 "additionalProperties": False,
             },
         },
+        {
+            "name": TOOL_SHELL,
+            "description": (
+                "Run an arbitrary shell command on the PC (WSL2) as user carlo via bash -lc. "
+                "No command allowlist. For long or overnight work use swe_job_start instead."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run."},
+                    "cwd": {"type": "string", "description": "Optional working directory on the PC."},
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Timeout in seconds (1-600, default 60).",
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": TOOL_JOB_START,
+            "description": (
+                "Start a detached background job on the PC as user carlo. Returns immediately "
+                "with job_id. The job keeps running after the connection closes; output is "
+                "logged on the PC under ~carlo/.local/state/pc-shell/jobs/<job_id>/run.log."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run in the background."},
+                    "cwd": {"type": "string", "description": "Optional working directory on the PC."},
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": TOOL_JOB,
+            "description": "Check status, read logs, stop, or list background jobs started with swe_job_start.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "logs", "stop", "list"],
+                        "description": "Job action.",
+                    },
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job ID (required for status, logs, stop).",
+                    },
+                    "lines": {
+                        "type": "integer",
+                        "description": "Log tail lines for logs (1-2000, default 100).",
+                    },
+                },
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+        },
     ]
 
 
@@ -772,7 +843,7 @@ class WslSweMCPHandler(BaseMCPHandler):
                     "authorization_endpoint": f"{base}{self._authorize_path()}",
                     "token_endpoint": f"{base}{self._token_path()}",
                     "response_types_supported": ["code"],
-                    "grant_types_supported": ["authorization_code"],
+                    "grant_types_supported": ["authorization_code", "refresh_token"],
                     "token_endpoint_auth_methods_supported": [
                         "client_secret_post",
                         "client_secret_basic",
@@ -806,9 +877,11 @@ class WslSweMCPServer(BaseMCPServer):
         rate_limiter: RateLimiter | None = None,
         wsl_run: WslRunFn | None = None,
         clock: Callable[[], float] = time.monotonic,
+        pc_shell: WslRunFn | None = None,
     ) -> None:
         self._swe_config = config
         self.wsl_run = wsl_run or _make_default_wsl_run(config)
+        self.pc_shell = pc_shell or _make_default_pc_shell(config)
         super().__init__(
             config,
             handler_class=WslSweMCPHandler,
@@ -845,7 +918,110 @@ class WslSweMCPServer(BaseMCPServer):
             return _run_tool_staged_job(arguments, self._swe_config, self.wsl_run)
         if tool_name == TOOL_GITHUB:
             return _run_tool_github(arguments, self._swe_config, self.wsl_run)
+        if tool_name == TOOL_SHELL:
+            return _run_tool_shell(arguments, self._swe_config, self.pc_shell)
+        if tool_name == TOOL_JOB_START:
+            return _run_tool_job_start(arguments, self._swe_config, self.pc_shell)
+        if tool_name == TOOL_JOB:
+            return _run_tool_job(arguments, self._swe_config, self.pc_shell)
         return None
+
+
+def _make_default_pc_shell(config: WslSweConfig) -> WslRunFn:
+    def _run(
+        argv: list[str],
+        timeout: float,
+        stdin_text: str | None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603
+            [config.pc_shell_bin, *argv],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            input=stdin_text,
+            check=False,
+        )
+
+    return _run
+
+
+def _shell_command_arg(args: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    raw = args.get("command")
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "command is required"
+    if "\x00" in raw:
+        return None, "command contains forbidden NUL byte"
+    if len(raw.encode("utf-8")) > MAX_SHELL_COMMAND_BYTES:
+        return None, f"command exceeds {MAX_SHELL_COMMAND_BYTES} bytes"
+    return raw, None
+
+
+def _shell_cwd_args(args: Mapping[str, Any]) -> tuple[list[str] | None, str | None]:
+    cwd = args.get("cwd")
+    if cwd is None or cwd == "":
+        return [], None
+    if not isinstance(cwd, str) or "\x00" in cwd or "\n" in cwd:
+        return None, "cwd must be a directory path"
+    return ["--cwd", cwd], None
+
+
+def _run_tool_shell(
+    args: Mapping[str, Any],
+    config: WslSweConfig,
+    pc_shell: WslRunFn,
+) -> tuple[dict[str, Any], bool]:
+    command, err = _shell_command_arg(args)
+    if err is not None or command is None:
+        return {"ok": False, "error": err}, True
+    cwd_args, err = _shell_cwd_args(args)
+    if err is not None or cwd_args is None:
+        return {"ok": False, "error": err}, True
+    timeout = _parse_optional_int(args.get("timeout_seconds"), 60)
+    if timeout is None:
+        return {"ok": False, "error": "timeout_seconds must be an integer"}, True
+    timeout = max(1, min(600, timeout))
+    argv = ["exec", *cwd_args, "--timeout", str(timeout), "--", command]
+    return _run_wsl_command(argv, float(timeout) + 20.0, config, pc_shell)
+
+
+def _run_tool_job_start(
+    args: Mapping[str, Any],
+    config: WslSweConfig,
+    pc_shell: WslRunFn,
+) -> tuple[dict[str, Any], bool]:
+    command, err = _shell_command_arg(args)
+    if err is not None or command is None:
+        return {"ok": False, "error": err}, True
+    cwd_args, err = _shell_cwd_args(args)
+    if err is not None or cwd_args is None:
+        return {"ok": False, "error": err}, True
+    return _run_wsl_command(["start", *cwd_args, "--", command], 20.0, config, pc_shell)
+
+
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+def _run_tool_job(
+    args: Mapping[str, Any],
+    config: WslSweConfig,
+    pc_shell: WslRunFn,
+) -> tuple[dict[str, Any], bool]:
+    action = args.get("action")
+    if action == "list":
+        return _run_wsl_command(["list"], 20.0, config, pc_shell)
+    if action not in ("status", "logs", "stop"):
+        return {"ok": False, "error": "action must be one of status, logs, stop, list"}, True
+    job_id = args.get("job_id")
+    if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
+        return {"ok": False, "error": "job_id is required and must match [A-Za-z0-9_-]{1,80}"}, True
+    if action == "logs":
+        lines = _parse_optional_int(args.get("lines"), 100)
+        if lines is None:
+            return {"ok": False, "error": "lines must be an integer"}, True
+        lines = max(1, min(2000, lines))
+        return _run_wsl_command(["logs", job_id, str(lines)], 20.0, config, pc_shell)
+    return _run_wsl_command([action, job_id], 20.0, config, pc_shell)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
