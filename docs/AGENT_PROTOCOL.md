@@ -11,13 +11,16 @@ Canonical single source of truth for all agents interacting with Carlo's infrast
 
 ## 2. Unified Coding Pipeline (`scripts/agent-code-run`)
 - Chat/control agents act as **thin dispatchers** (avoid heavy multi-file editing inline to preserve quota and prevent drift).
+- **Vendor-neutral dispatch:** Never hardcode model slugs in prompts, skills, or docs. Pass an abstract capability tier (`--tier orchestrator | high | medium | fast | local`, default `orchestrator`) and let `agent-code-run` resolve live slugs at runtime against `agy models` with ranked fallbacks.
 - Write a compact 6-key task envelope (`TASK`, `FACTS`, `PATHS`, `OUTPUT`, `CHECK`, `CEILING`) to `/tmp/task_<slug>.md` and launch `agent-code-run` **detached** via `swe_job_start`:
   ```bash
-  agent-code-run --from <agent> --repo ~/nixos --branch feat/<slug> --files <csv> --title "feat: <summary>" --task-file /tmp/task_<slug>.md --check "<verify-cmd>"
+  agent-code-run --from <agent> --repo ~/nixos --branch feat/<slug> --tier orchestrator --files <csv> --title "feat: <summary>" --task-file /tmp/task_<slug>.md --check "<verify-cmd>"
   ```
-- **Backend & model defaults:**
-  - Default `--backend auto` + `--model gemini-pro-orchestrator-neon`: uses Neon Orchestrator with Helium subagents upfront for clean first-pass diffs.
-  - Override with `--model gemini-4-neon-high` for dense single-file debugging, or pass `--files f1,f2` so `--backend auto` uses local `qwen4` (`llm-arbiter :8081`) when idle for small 1-2 file tasks (with `gemini-4-neon-high` rescue).
+- **Tier & backend behavior:**
+  - `--tier orchestrator` (default): resolves the top available orchestrator model dynamically for multi-file planning and delegation.
+  - `--tier high` / `medium` / `fast`: resolves the top live single-agent model for that tier; `--tier local` forces local `qwen4` (`llm-arbiter :8081`).
+  - With `--backend auto` and 1–2 `--files`, uses local `qwen4` when idle (with dynamically resolved `medium`/`high` plan/rescue models), otherwise falls back to `agy`.
+- **Drift & health check:** Run `agent-code-run --doctor` (or `agent-code-run --doctor --post-alert` from a scheduled check) to verify the active CLI binary, live model slugs for every tier, Supermemory MCP, symlinks, and config files.
 - **Enforced guardrails:**
   - Refuses `main`/`master`, refuses existing local branches unless `--reuse-branch` is passed, and blocks `~/pi-nixos`.
   - Rejects stray/junk/secret files (`*.bak`, `*.tmp`, `*.log`, `.env*`, `edit_*.py`, `*:Zone.Identifier`, stray `flake.lock`), enforces `--files` scope when provided, and always opens a **Draft PR** (`gh pr create --draft`).
