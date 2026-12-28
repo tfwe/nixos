@@ -62,6 +62,7 @@
     digest-board,
     jobsearch-serve,
     llm-arbiter,
+    ...
   }@inputs: let
     adminPubKeys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHNx18NSj3eSyULkt6szSC8a7Binsdon+SbCf9rOZRc2 carlo@pc"
