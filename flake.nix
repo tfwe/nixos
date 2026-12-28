@@ -58,7 +58,6 @@
     lanzaboote,
     sops-nix,
     nixos-wsl,
-    hermes-agent,
     govee-lights,
     digest-board,
     jobsearch-serve,
