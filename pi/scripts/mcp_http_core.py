@@ -205,7 +205,7 @@ class MCPHttpConfig:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_path", normalize_base_path(self.base_path))
-        object.__setattr__(self, "token_ttl_seconds", _clamp_int(self.token_ttl_seconds, 60, 86_400))
+        object.__setattr__(self, "token_ttl_seconds", _clamp_int(self.token_ttl_seconds, 60, 10 * 365 * 86_400))
         object.__setattr__(self, "code_ttl_seconds", _clamp_int(self.code_ttl_seconds, 30, 600))
         object.__setattr__(
             self,
@@ -299,7 +299,7 @@ class OAuthStore:
         refresh_ttl_seconds: int = 180 * 86_400,
     ) -> None:
         self._code_ttl = _clamp_int(code_ttl_seconds, 30, 600)
-        self._token_ttl = _clamp_int(token_ttl_seconds, 60, 86_400)
+        self._token_ttl = _clamp_int(token_ttl_seconds, 60, 10 * 365 * 86_400)
         self._refresh_ttl = _clamp_int(refresh_ttl_seconds, 3_600, 10 * 365 * 86_400)
         self._state_path = (state_path or "").strip()
         if self._state_path and clock is time.monotonic:
@@ -461,8 +461,9 @@ class OAuthStore:
         now = self._clock()
         with self._lock:
             self._prune_expired(self._refresh, now)
-            record = self._refresh.pop(key, None)
-            if record is not None:
+            record = self._refresh.get(key)
+            if record is not None and record.expires_at > now:
+                self._refresh[key] = RefreshRecord(client_id=record.client_id, scope=record.scope, expires_at=now + self._refresh_ttl)
                 self._save_state_locked()
         if record is None or record.expires_at <= now:
             return None
