@@ -63,7 +63,12 @@ in
           "SUPERMEMORY_MCP_PORT=6768"
           "PYTHONUNBUFFERED=1"
           "PYTHONPATH=${mcpCoreDir}"
+          "SUPERMEMORY_MCP_OAUTH_STATE_FILE=/var/lib/supermemory-mcp-http/oauth-tokens.json"
         ];
+        # Persist OAuth access/refresh token hashes so connector logins survive
+        # restarts. StateDirectory is writable under ProtectSystem=strict.
+        StateDirectory = "supermemory-mcp-http";
+        StateDirectoryMode = "0700";
         EnvironmentFile = config.sops.templates."supermemory-mcp-http.env".path;
         ExecStart = "${pkgs.python3}/bin/python3 ${../scripts/supermemory_mcp_http.py} --host 127.0.0.1 --port 6768";
         Restart = "on-failure";

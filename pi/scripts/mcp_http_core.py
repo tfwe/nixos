@@ -198,11 +198,21 @@ class MCPHttpConfig:
     extra_subpath_discovery: tuple[tuple[str, str], ...] = ()
     default_scope: str = DEFAULT_SCOPE
     internal_bearer_token: str = ""
+    # When set, access and refresh token hashes are persisted here so logins
+    # survive a service restart. Empty keeps the in-memory-only behaviour.
+    oauth_state_path: str = ""
+    refresh_ttl_seconds: int = 180 * 86_400
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "base_path", normalize_base_path(self.base_path))
         object.__setattr__(self, "token_ttl_seconds", _clamp_int(self.token_ttl_seconds, 60, 86_400))
         object.__setattr__(self, "code_ttl_seconds", _clamp_int(self.code_ttl_seconds, 30, 600))
+        object.__setattr__(
+            self,
+            "refresh_ttl_seconds",
+            _clamp_int(self.refresh_ttl_seconds, 3_600, 10 * 365 * 86_400),
+        )
+        object.__setattr__(self, "oauth_state_path", (self.oauth_state_path or "").strip())
         object.__setattr__(self, "max_code_entries", max(1, self.max_code_entries))
         object.__setattr__(self, "max_token_entries", max(1, self.max_token_entries))
         object.__setattr__(self, "authorize_rate_limit", max(1, self.authorize_rate_limit))
@@ -262,6 +272,13 @@ class TokenRecord:
     expires_at: float
 
 
+@dataclass(frozen=True)
+class RefreshRecord:
+    client_id: str
+    scope: str
+    expires_at: float
+
+
 class OAuthStore:
     """Thread-safe bounded in-memory OAuth authorization code and token store.
 
@@ -278,15 +295,76 @@ class OAuthStore:
         max_code_entries: int = 64,
         max_token_entries: int = 1024,
         clock: Callable[[], float] = time.monotonic,
+        state_path: str = "",
+        refresh_ttl_seconds: int = 180 * 86_400,
     ) -> None:
         self._code_ttl = _clamp_int(code_ttl_seconds, 30, 600)
         self._token_ttl = _clamp_int(token_ttl_seconds, 60, 86_400)
+        self._refresh_ttl = _clamp_int(refresh_ttl_seconds, 3_600, 10 * 365 * 86_400)
+        self._state_path = (state_path or "").strip()
+        if self._state_path and clock is time.monotonic:
+            # Persisted expiries must be comparable across process restarts,
+            # so a persistent store uses wall-clock time.
+            clock = time.time
         self._max_code_entries = max(1, max_code_entries)
         self._max_token_entries = max(1, max_token_entries)
         self._clock = clock
         self._lock = threading.Lock()
         self._codes: OrderedDict[str, AuthCodeRecord] = OrderedDict()
         self._tokens: OrderedDict[str, TokenRecord] = OrderedDict()
+        self._refresh: OrderedDict[str, RefreshRecord] = OrderedDict()
+        if self._state_path:
+            self._load_state()
+
+    def _load_state(self) -> None:
+        try:
+            with open(self._state_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: could not load OAuth state: {type(exc).__name__}", file=sys.stderr)
+            return
+        if not isinstance(data, dict):
+            return
+        now = self._clock()
+        for key, item in (data.get("tokens") or {}).items():
+            try:
+                rec = TokenRecord(str(item["client_id"]), str(item["scope"]), float(item["expires_at"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if isinstance(key, str) and rec.expires_at > now:
+                self._tokens[key] = rec
+        for key, item in (data.get("refresh") or {}).items():
+            try:
+                rrec = RefreshRecord(str(item["client_id"]), str(item["scope"]), float(item["expires_at"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if isinstance(key, str) and rrec.expires_at > now:
+                self._refresh[key] = rrec
+
+    def _save_state_locked(self) -> None:
+        if not self._state_path:
+            return
+        payload = {
+            "tokens": {
+                k: {"client_id": r.client_id, "scope": r.scope, "expires_at": r.expires_at}
+                for k, r in self._tokens.items()
+            },
+            "refresh": {
+                k: {"client_id": r.client_id, "scope": r.scope, "expires_at": r.expires_at}
+                for k, r in self._refresh.items()
+            },
+        }
+        tmp = f"{self._state_path}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self._state_path)
+        except OSError as exc:
+            print(f"WARNING: could not persist OAuth state: {type(exc).__name__}", file=sys.stderr)
 
     def _prune_expired(
         self,
@@ -337,7 +415,13 @@ class OAuthStore:
             return None
         return record
 
-    def issue_token(self, client_id: str, scope: str = DEFAULT_SCOPE) -> tuple[str, int]:
+    def issue_token(
+        self,
+        client_id: str,
+        scope: str = DEFAULT_SCOPE,
+        *,
+        persist: bool = True,
+    ) -> tuple[str, int]:
         access_token = secrets.token_urlsafe(32)
         token_hash = _sha256_hex(access_token)
         now = self._clock()
@@ -350,7 +434,39 @@ class OAuthStore:
             self._prune_expired(self._tokens, now)
             self._evict_overflow(self._tokens, self._max_token_entries)
             self._tokens[token_hash] = record
+            if persist:
+                self._save_state_locked()
         return access_token, self._token_ttl
+
+    def issue_refresh_token(self, client_id: str, scope: str = DEFAULT_SCOPE) -> str:
+        refresh_token = secrets.token_urlsafe(48)
+        key = _sha256_hex(refresh_token)
+        now = self._clock()
+        with self._lock:
+            self._prune_expired(self._refresh, now)
+            self._evict_overflow(self._refresh, self._max_token_entries)
+            self._refresh[key] = RefreshRecord(
+                client_id=client_id,
+                scope=scope,
+                expires_at=now + self._refresh_ttl,
+            )
+            self._save_state_locked()
+        return refresh_token
+
+    def consume_refresh_token(self, refresh_token: str) -> RefreshRecord | None:
+        """Validate and rotate (single-use) a refresh token."""
+        if not refresh_token:
+            return None
+        key = _sha256_hex(refresh_token)
+        now = self._clock()
+        with self._lock:
+            self._prune_expired(self._refresh, now)
+            record = self._refresh.pop(key, None)
+            if record is not None:
+                self._save_state_locked()
+        if record is None or record.expires_at <= now:
+            return None
+        return record
 
     def verify_token(self, access_token: str) -> TokenRecord | None:
         if not access_token:
@@ -537,6 +653,8 @@ class BaseMCPServer(ThreadingHTTPServer):
             max_code_entries=config.max_code_entries,
             max_token_entries=config.max_token_entries,
             clock=clock,
+            state_path=config.oauth_state_path,
+            refresh_ttl_seconds=config.refresh_ttl_seconds,
         )
         self.rate_limiter = rate_limiter or RateLimiter(clock=clock)
         self._tools_provider = tools_provider
@@ -656,7 +774,7 @@ class BaseMCPHandler(BaseHTTPRequestHandler):
             "authorization_endpoint": f"{base}{subpath}/oauth/authorize",
             "token_endpoint": f"{base}{subpath}/oauth/token",
             "response_types_supported": ["code"],
-            "grant_types_supported": ["authorization_code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
             "token_endpoint_auth_methods_supported": [
                 "client_secret_post",
                 "client_secret_basic",
@@ -1229,12 +1347,16 @@ class BaseMCPHandler(BaseHTTPRequestHandler):
             self._send_invalid_client(source_key)
             return
 
-        if params.get("grant_type") != "authorization_code":
+        grant_type = params.get("grant_type")
+        if grant_type == "refresh_token":
+            self._handle_refresh_grant(params, client_id, source_key)
+            return
+        if grant_type != "authorization_code":
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {
                     "error": "unsupported_grant_type",
-                    "error_description": "Only authorization_code is supported",
+                    "error_description": "Only authorization_code and refresh_token are supported",
                 },
                 extra_headers={"Cache-Control": "no-store"},
             )
@@ -1277,17 +1399,61 @@ class BaseMCPHandler(BaseHTTPRequestHandler):
             return
 
         limiter.reset_token_failures(source_key)
-        access_token, expires_in = self.mcp_server.oauth_store.issue_token(
+        store = self.mcp_server.oauth_store
+        access_token, expires_in = store.issue_token(
             client_id=client_id,
             scope=record.scope,
+            persist=False,
         )
+        refresh_token = store.issue_refresh_token(client_id=client_id, scope=record.scope)
         self._send_json(
             HTTPStatus.OK,
             {
                 "access_token": access_token,
                 "token_type": "Bearer",
                 "expires_in": expires_in,
+                "refresh_token": refresh_token,
                 "scope": record.scope,
+            },
+            extra_headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    def _handle_refresh_grant(
+        self,
+        params: dict[str, str],
+        client_id: str,
+        source_key: str,
+    ) -> None:
+        store = self.mcp_server.oauth_store
+        record = store.consume_refresh_token(params.get("refresh_token", ""))
+        if record is None or not hmac.compare_digest(record.client_id, client_id):
+            self._record_token_failure(source_key)
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "invalid_grant", "error_description": "Invalid refresh token"},
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+        scope = record.scope
+        requested = (params.get("scope") or "").strip()
+        if requested and requested != scope:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "invalid_scope", "error_description": "Scope cannot be changed on refresh"},
+                extra_headers={"Cache-Control": "no-store"},
+            )
+            return
+        self.mcp_server.rate_limiter.reset_token_failures(source_key)
+        access_token, expires_in = store.issue_token(client_id=client_id, scope=scope, persist=False)
+        new_refresh = store.issue_refresh_token(client_id=client_id, scope=scope)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "access_token": access_token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+                "refresh_token": new_refresh,
+                "scope": scope,
             },
             extra_headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
         )
