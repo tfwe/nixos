@@ -48,15 +48,7 @@
     llm-arbiter.url = "github:tfwe/llm-arbiter";
   };
 
-  outputs =
-    let
-      adminPubKeys = [
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHNx18NSj3eSyULkt6szSC8a7Binsdon+SbCf9rOZRc2 carlo@pc"
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsSWCDkWxwQE+oSMKQph1g3dl/iy6Mx4zQCYbae9tun carlo@xps"
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJVhCKzgFP32jJSu6WmwXi5WNO0tj5WouoCzr7Basn+b carlo@pc-wsl"
-      ];
-    in
- {
+  outputs = {
     self,
     nixpkgs,
     home-manager,
@@ -72,6 +64,11 @@
     jobsearch-serve,
     llm-arbiter,
   }@inputs: let
+    adminPubKeys = [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHNx18NSj3eSyULkt6szSC8a7Binsdon+SbCf9rOZRc2 carlo@pc"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsSWCDkWxwQE+oSMKQph1g3dl/iy6Mx4zQCYbae9tun carlo@xps"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJVhCKzgFP32jJSu6WmwXi5WNO0tj5WouoCzr7Basn+b carlo@pc-wsl"
+    ];
     system = "x86_64-linux";
     pkgs = nixpkgs.legacyPackages.${system};
     deployPkg = pkgs.writeShellApplication {
