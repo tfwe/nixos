@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""Lightweight cross-agent handoff bus on pc (~/.local/state/agent-bus/).
+
+Shared by Grok, Gemini, Hermes, and Antigravity via swe_shell—no Pixel 10 required.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+BUS_DIR = Path.home() / ".local/state/agent-bus"
+MSG_FILE = BUS_DIR / "messages.jsonl"
+RUN_FILE = BUS_DIR / "runs.jsonl"
+LATEST_MD = BUS_DIR / "latest.md"
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ensure() -> None:
+    BUS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _append_jsonl(path: Path, obj: dict) -> None:
+    _ensure()
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def _tail_jsonl(path: Path, limit: int) -> list[dict]:
+    if not path.exists():
+        return []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    out = []
+    for line in lines[-limit:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _refresh_latest() -> None:
+    runs = _tail_jsonl(RUN_FILE, 5)
+    msgs = _tail_jsonl(MSG_FILE, 10)
+    parts = ["# Agent Bus — Latest Activity\n"]
+    parts.append("## Recent Code Runs")
+    if not runs:
+        parts.append("- (none yet)")
+    for r in reversed(runs):
+        parts.append(
+            f"- `{r.get('ts')}` **{r.get('from')}** -> `{r.get('branch')}` "
+            f"({r.get('backend')}/{r.get('model')}): {r.get('title')} | {r.get('pr_url')}"
+        )
+    parts.append("\n## Recent Cross-Agent Messages")
+    if not msgs:
+        parts.append("- (none yet)")
+    for m in reversed(msgs):
+        parts.append(
+            f"- `{m.get('ts')}` **{m.get('from')} -> {m.get('to')}** "
+            f"[{m.get('topic')}]: {m.get('body')}"
+        )
+    LATEST_MD.write_text("\n".join(parts) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="agent-bus")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_post = sub.add_parser("post", help="Post a handoff message to another agent")
+    p_post.add_argument("--from", dest="sender", required=True)
+    p_post.add_argument("--to", dest="recipient", default="all")
+    p_post.add_argument("--topic", required=True)
+    p_post.add_argument("--body", required=True)
+
+    p_read = sub.add_parser("read", help="Read recent messages")
+    p_read.add_argument("--to", dest="recipient", default="")
+    p_read.add_argument("--limit", type=int, default=10)
+
+    p_run = sub.add_parser("record-run", help="Record an agent-code-run outcome")
+    p_run.add_argument("--from", dest="sender", required=True)
+    p_run.add_argument("--repo", required=True)
+    p_run.add_argument("--branch", required=True)
+    p_run.add_argument("--backend", required=True)
+    p_run.add_argument("--model", required=True)
+    p_run.add_argument("--title", required=True)
+    p_run.add_argument("--pr-url", required=True)
+    p_run.add_argument("--diff-stat", default="")
+
+    sub.add_parser("latest", help="Print latest.md summary")
+
+    args = ap.parse_args()
+    if args.cmd == "post":
+        _append_jsonl(
+            MSG_FILE,
+            {
+                "ts": _now(),
+                "from": args.sender,
+                "to": args.recipient,
+                "topic": args.topic,
+                "body": args.body,
+            },
+        )
+        _refresh_latest()
+        print(f"Posted message from {args.sender} to {args.recipient}.")
+        return 0
+    if args.cmd == "record-run":
+        _append_jsonl(
+            RUN_FILE,
+            {
+                "ts": _now(),
+                "from": args.sender,
+                "repo": args.repo,
+                "branch": args.branch,
+                "backend": args.backend,
+                "model": args.model,
+                "title": args.title,
+                "pr_url": args.pr_url,
+                "diff_stat": args.diff_stat,
+            },
+        )
+        _refresh_latest()
+        return 0
+    if args.cmd == "read":
+        msgs = _tail_jsonl(MSG_FILE, args.limit * 3)
+        if args.recipient:
+            msgs = [m for m in msgs if m.get("to") in (args.recipient, "all")]
+        for m in msgs[-args.limit :]:
+            print(f"[{m['ts']}] {m['from']} -> {m['to']} ({m['topic']}): {m['body']}")
+        return 0
+    if args.cmd == "latest":
+        _ensure()
+        if not LATEST_MD.exists():
+            _refresh_latest()
+        print(LATEST_MD.read_text(encoding="utf-8"), end="")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
