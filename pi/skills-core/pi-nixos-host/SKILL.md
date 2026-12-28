@@ -5,15 +5,15 @@ description: How to inspect services, ports, storage, packages, and custody boun
 
 # Pi NixOS Host Navigation
 
-1. **Read `/etc/host-manifest.md` first** before probing services, ports, mounts, or packages. It is generated directly by NixOS from the active flake configuration.
+1. **Read `/etc/host-manifest.md` first** before probing services, ports, mounts, or packages. It is generated directly by NixOS from the active `tfwe/nixos` flake configuration.
 2. **Service & log checks:** Use `systemctl status <unit> --no-pager` and `journalctl -u <unit> -n 50 --no-pager`. Never recursively `grep` or `find` inside `/nix/store/`.
 3. **Package policy (declarative host):**
    - Never run `nix-env` or `nix profile install`.
    - For a one-off CLI tool, run it ephemerally via `nix run nixpkgs#<pkg> -- <args>` or `nix shell nixpkgs#<pkg> -c <cmd>` (`nixpkgs` is pinned to the host flake registry).
-   - Permanent packages, services, and OS config changes must be declared in `pi-nixos` on WSL2/PC and deployed remotely via `nixos-rebuild`.
+   - Permanent packages, services, and OS config changes must be declared in **`tfwe/nixos`** (`~/nixos/pi/` on WSL2 `pc`) and deployed remotely via `nix run .#deploy -- pi`. Never edit or deploy from `tfwe/pi-nixos` (frozen portfolio piece).
 4. **Secrets & hardware boundaries:**
    - Service secrets are decrypted at boot by `sops-nix` into `/run/secrets/` with `0400` permissions. Never dump or extract plaintext credentials, and never search `/nix/store/` for passwords.
-   - `pi-nixos` and `gh` authentication intentionally live on WSL2, not on the Pi.
+   - `tfwe/nixos` and `gh` authentication intentionally live on WSL2 `pc` (accessible via `ssh wsl-carlo`), not on the Pi.
    - Never mount, read, or modify the legacy Debian 13 SD card (physical rollback).
 5. **Local PC inference self-triage:**
    - On `llm-arbiter` or `lmstudio-local` connection errors, empty models, or stream stalls, run `local-llm-status` (zero-token, read-only) immediately instead of guessing IPs or probing `/run/secrets/`.
