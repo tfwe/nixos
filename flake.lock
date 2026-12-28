@@ -17,10 +17,7 @@
     },
     "digest-board": {
       "inputs": {
-        "nixpkgs": [
-          "pi-nixos",
-          "nixpkgs"
-        ]
+        "nixpkgs": "nixpkgs_4"
       },
       "locked": {
         "lastModified": 1796941150,
@@ -91,7 +88,6 @@
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": [
-          "pi-nixos",
           "hermes-agent",
           "nixpkgs"
         ]
@@ -112,10 +108,7 @@
     },
     "govee-lights": {
       "inputs": {
-        "nixpkgs": [
-          "pi-nixos",
-          "nixpkgs"
-        ]
+        "nixpkgs": "nixpkgs_4"
       },
       "locked": {
         "lastModified": 1797390814,
@@ -178,7 +171,6 @@
     "home-manager_2": {
       "inputs": {
         "nixpkgs": [
-          "pi-nixos",
           "hermes-agent",
           "nixpkgs"
         ]
@@ -199,10 +191,7 @@
     },
     "jobsearch-serve": {
       "inputs": {
-        "nixpkgs": [
-          "pi-nixos",
-          "nixpkgs"
-        ]
+        "nixpkgs": "nixpkgs_4"
       },
       "locked": {
         "lastModified": 1796956892,
@@ -244,10 +233,7 @@
     },
     "llm-arbiter": {
       "inputs": {
-        "nixpkgs": [
-          "pi-nixos",
-          "nixpkgs"
-        ]
+        "nixpkgs": "nixpkgs_4"
       },
       "locked": {
         "lastModified": 1797393346,
@@ -365,30 +351,6 @@
         "type": "github"
       }
     },
-    "pi-nixos": {
-      "inputs": {
-        "digest-board": "digest-board",
-        "govee-lights": "govee-lights",
-        "hermes-agent": "hermes-agent",
-        "jobsearch-serve": "jobsearch-serve",
-        "llm-arbiter": "llm-arbiter",
-        "nixpkgs": "nixpkgs_4",
-        "sops-nix": "sops-nix"
-      },
-      "locked": {
-        "lastModified": 1797573095,
-        "narHash": "sha256-ipyh06jC/Ugllni9/dt1kBdkhx0xFG2WkzhfcxZfiPk=",
-        "owner": "tfwe",
-        "repo": "pi-nixos",
-        "rev": "3afea00d294812b39cd69d60b3097b9fc8c7e713",
-        "type": "github"
-      },
-      "original": {
-        "owner": "tfwe",
-        "repo": "pi-nixos",
-        "type": "github"
-      }
-    },
     "plasma-manager": {
       "inputs": {
         "home-manager": [
@@ -437,17 +399,14 @@
     "pyproject-build-systems": {
       "inputs": {
         "nixpkgs": [
-          "pi-nixos",
           "hermes-agent",
           "nixpkgs"
         ],
         "pyproject-nix": [
-          "pi-nixos",
           "hermes-agent",
           "pyproject-nix"
         ],
         "uv2nix": [
-          "pi-nixos",
           "hermes-agent",
           "uv2nix"
         ]
@@ -469,7 +428,6 @@
     "pyproject-nix": {
       "inputs": {
         "nixpkgs": [
-          "pi-nixos",
           "hermes-agent",
           "nixpkgs"
         ]
@@ -496,9 +454,13 @@
         "nixos-hardware": "nixos-hardware",
         "nixos-wsl": "nixos-wsl",
         "nixpkgs": "nixpkgs_2",
-        "pi-nixos": "pi-nixos",
         "plasma-manager": "plasma-manager",
-        "sops-nix": "sops-nix_2"
+        "sops-nix": "sops-nix_2",
+        "hermes-agent": "hermes-agent",
+        "govee-lights": "govee-lights",
+        "digest-board": "digest-board",
+        "jobsearch-serve": "jobsearch-serve",
+        "llm-arbiter": "llm-arbiter"
       }
     },
     "rust-overlay": {
@@ -519,27 +481,6 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "type": "github"
-      }
-    },
-    "sops-nix": {
-      "inputs": {
-        "nixpkgs": [
-          "pi-nixos",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1796303628,
-        "narHash": "sha256-iTiR9jR4eQz71CPCpaVSbSRzKqRfwcEDDriQ+GNHLio=",
-        "owner": "Mic92",
-        "repo": "sops-nix",
-        "rev": "d797e27c9d03344ffafabb8552549441517b04df",
-        "type": "github"
-      },
-      "original": {
-        "owner": "Mic92",
-        "repo": "sops-nix",
         "type": "github"
       }
     },
@@ -566,12 +507,10 @@
     "uv2nix": {
       "inputs": {
         "nixpkgs": [
-          "pi-nixos",
           "hermes-agent",
           "nixpkgs"
         ],
         "pyproject-nix": [
-          "pi-nixos",
           "hermes-agent",
           "pyproject-nix"
         ]

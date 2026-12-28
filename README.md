@@ -1,6 +1,6 @@
 # `tfwe/nixos` — Declarative NixOS 26.11 Fleet
 
-Clean 2026 NixOS monorepo unifying the **Dell XPS 15 7590** (`xps`), **Desktop PC** (`pc`), **Desktop PC WSL2** (`pc-wsl`), **Raspberry Pi 4B** (`pi`, re-exported from [`tfwe/pi-nixos`](https://github.com/tfwe/pi-nixos)), and the **XPS Installer ISO** (`xps-installer`).
+Clean 2026 NixOS monorepo unifying the **Dell XPS 15 7590** (`xps`), **Desktop PC** (`pc`), **Desktop PC WSL2** (`pc-wsl`), **Raspberry Pi 4B** (`pi`, configured in this repo under `pi/`), and the **XPS Installer ISO** (`xps-installer`).
 
 ## Layout
 

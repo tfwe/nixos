@@ -1,0 +1,20 @@
+name: context-breaker
+label: Context Breaker
+kind: standalone
+version: 0.1.0
+author: tfwe
+description: >-
+  Pre-LLM guard that ends a turn before a prompt over the token limit is billed.
+  Blocks with an actionable message when conversation history exceeds
+  max_prompt_tokens (default 200000) in ~/.hermes/state/context-breaker.json, so a
+  session whose compression aborted cannot keep re-billing a 500k-token prompt.
+  Also registers a bounded active-task-checkpoints session-start prompt section
+  summarizing /var/lib/hermes/state/tasks/*.md checkpoints (fail-open, zero
+  prompt-cache prefix churn). Never mutates history. Fail-open on any error;
+  dry-run by touching ~/.hermes/state/context-breaker-dry-run. Also injects a
+  one-line chunked-write constraint after large reads or truncated turns, and
+  gates oversized single-shot writes on pre_tool_call (Issue #107).
+provides_tools: []
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call

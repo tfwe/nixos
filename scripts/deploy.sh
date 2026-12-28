@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ALLOW_STALE_PI=0
+# --allow-stale-pi is accepted and ignored: the Pi config now lives in this repo.
 POSITIONAL=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --allow-stale-pi)
-      ALLOW_STALE_PI=1
       shift
       ;;
     -*)
@@ -50,36 +49,6 @@ esac
 FLAKE_ROOT="${FLAKE_ROOT:-$PWD}"
 if [[ ! -f "${FLAKE_ROOT}/flake.nix" ]]; then
   FLAKE_ROOT="/home/carlo/nixos"
-fi
-
-if [[ "${HOST}" == "pi" && "${ALLOW_STALE_PI}" -eq 0 ]]; then
-  LOCKED_REV=""
-  if command -v jq >/dev/null 2>&1; then
-    LOCKED_REV="$(jq -r '.nodes["pi-nixos"].locked.rev // empty' "${FLAKE_ROOT}/flake.lock")"
-  elif command -v python3 >/dev/null 2>&1; then
-    LOCKED_REV="$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); print(d.get("nodes", {}).get("pi-nixos", {}).get("locked", {}).get("rev", ""))' "${FLAKE_ROOT}/flake.lock")"
-  else
-    echo "Error: neither jq nor python3 is available to inspect flake.lock." >&2
-    exit 1
-  fi
-
-  if [[ -z "${LOCKED_REV}" || "${LOCKED_REV}" == "null" ]]; then
-    echo "Error: could not read nodes[\"pi-nixos\"].locked.rev from ${FLAKE_ROOT}/flake.lock." >&2
-    exit 1
-  fi
-
-  if REMOTE_OUT="$(git ls-remote https://github.com/tfwe/pi-nixos.git refs/heads/main 2>/dev/null)"; then
-    REMOTE_REV="${REMOTE_OUT%%[[:space:]]*}"
-    if [[ -n "${REMOTE_REV}" && "${LOCKED_REV}" != "${REMOTE_REV}" ]]; then
-      echo "Error: pi-nixos lock (${LOCKED_REV}) is behind origin/main (${REMOTE_REV})." >&2
-      echo "Run 'nix flake update pi-nixos' or pass '--allow-stale-pi' to deploy anyway." >&2
-      exit 1
-    elif [[ -z "${REMOTE_REV}" ]]; then
-      echo "Warning: git ls-remote returned empty output for pi-nixos; continuing with locked rev ${LOCKED_REV}." >&2
-    fi
-  else
-    echo "Warning: failed to query remote pi-nixos (offline or network error); continuing with locked rev ${LOCKED_REV}." >&2
-  fi
 fi
 
 echo "=== Building .#nixosConfigurations.${HOST} on $(hostname) ==="

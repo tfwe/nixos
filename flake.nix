@@ -1,5 +1,5 @@
 {
-  description = "Declarative NixOS 26.11 fleet (XPS 15 7590, Raspberry Pi 4 via pi-nixos, Desktop PC)";
+  description = "Declarative NixOS 26.11 fleet (XPS 15 7590, Raspberry Pi 4, Desktop PC)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -36,8 +36,16 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # Keep pi-nixos on its own pinned lock to avoid disrupting the live Pi.
-    pi-nixos.url = "github:tfwe/pi-nixos";
+    hermes-agent.url = "github:NousResearch/hermes-agent";
+
+    # Pinned to the nixpkgs revision pi-nixos used, so this copy evaluates the same Pi.
+    govee-lights.url = "github:tfwe/govee-lights";
+    # Pinned to the nixpkgs revision pi-nixos used, so this copy evaluates the same Pi.
+    digest-board.url = "github:tfwe/digest-board";
+    # Pinned to the nixpkgs revision pi-nixos used, so this copy evaluates the same Pi.
+    jobsearch-serve.url = "github:tfwe/jobsearch-serve";
+    # Pinned to the nixpkgs revision pi-nixos used, so this copy evaluates the same Pi.
+    llm-arbiter.url = "github:tfwe/llm-arbiter";
   };
 
   outputs = {
@@ -50,8 +58,17 @@
     lanzaboote,
     sops-nix,
     nixos-wsl,
-    pi-nixos,
+    govee-lights,
+    digest-board,
+    jobsearch-serve,
+    llm-arbiter,
+    ...
   }@inputs: let
+    adminPubKeys = [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHNx18NSj3eSyULkt6szSC8a7Binsdon+SbCf9rOZRc2 carlo@pc"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsSWCDkWxwQE+oSMKQph1g3dl/iy6Mx4zQCYbae9tun carlo@xps"
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJVhCKzgFP32jJSu6WmwXi5WNO0tj5WouoCzr7Basn+b carlo@pc-wsl"
+    ];
     system = "x86_64-linux";
     pkgs = nixpkgs.legacyPackages.${system};
     deployPkg = pkgs.writeShellApplication {
@@ -163,7 +180,50 @@
         ];
       };
 
-      inherit (pi-nixos.nixosConfigurations) pi pi-bootstrap;
+      pi-bootstrap = nixpkgs.lib.nixosSystem {
+        system = "aarch64-linux";
+        modules = [
+          "${nixpkgs}/nixos/modules/installer/sd-card/sd-image-aarch64.nix"
+          (_: {
+            sdImage.compressImage = false;
+            networking.hostName = "pi-bootstrap";
+            services.openssh = {
+              enable = true;
+              settings = {
+                PasswordAuthentication = false;
+                PermitRootLogin = "no";
+              };
+            };
+            users.users.carlo = {
+              isNormalUser = true;
+              extraGroups = [ "wheel" ];
+              openssh.authorizedKeys.keys = adminPubKeys;
+            };
+            security.sudo.wheelNeedsPassword = false;
+            system.stateVersion = "26.11";
+          })
+        ];
+      };
+
+      pi = nixpkgs.lib.nixosSystem {
+        system = "aarch64-linux";
+        specialArgs = { inherit adminPubKeys inputs; };
+        modules = [
+          sops-nix.nixosModules.sops
+          ./pi/hosts/pi/configuration.nix
+          ./pi/modules/memory.nix
+          ./pi/modules/wol.nix
+          ./pi/modules/hermes.nix
+          ./pi/modules/watchdogs.nix
+          ./pi/modules/comms.nix
+          digest-board.nixosModules.default
+          jobsearch-serve.nixosModules.default
+          govee-lights.nixosModules.default
+          ./pi/modules/govee-lights.nix
+          llm-arbiter.nixosModules.default
+          ./pi/modules/llm-arbiter.nix
+        ];
+      };
     };
   };
 }
