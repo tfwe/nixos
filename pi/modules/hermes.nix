@@ -262,9 +262,9 @@ in
       isolation: in_process
 
     model:
-      default: nvidia/nemotron-3-ultra-550b-a55b:free
-      provider: nous
-      base_url: https://inference-api.nousresearch.com/v1
+      default: qwen4-35b-a3b-gsq-rco-iq3_xxs
+      provider: llm-arbiter
+      base_url: http://127.0.0.1:8081/v1
       api_mode: chat_completions
 
     providers:
