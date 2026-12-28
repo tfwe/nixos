@@ -46,7 +46,7 @@ if ! command -v shellcheck >/dev/null 2>&1; then
   status=1
 else
   shopt -s nullglob
-  scripts_files=(scripts/*.sh)
+  scripts_files=(scripts/*.sh pc/*.sh)
   if [ "${#scripts_files[@]}" -gt 0 ]; then
     shellcheck "${scripts_files[@]}"
   fi

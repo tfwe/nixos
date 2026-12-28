@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "supermemory": {
+      "args": [
+        "-d",
+        "Ubuntu",
+        "--",
+        "/home/carlo/.local/bin/supermemory-mcp.py"
+      ],
+      "command": "wsl.exe",
+      "disabled": false
+    }
+  }
+}

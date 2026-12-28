@@ -1,0 +1,8 @@
+{
+  "model": "Orchestrator (Neon)",
+  "trustedWorkspaces": [
+    "/home/carlo"
+  ],
+  "toolPermission": "always-proceed",
+  "enableTerminalSandbox": false
+}
