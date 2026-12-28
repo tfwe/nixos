@@ -2,6 +2,8 @@
 set -euo pipefail
 
 DRY_RUN=0
+CHECK_MODE=0
+DRIFT_COUNT=0
 SKIP_WINDOWS=0
 WITH_TASKS=0
 WIN_USER=""
@@ -15,6 +17,7 @@ from tfwe/nixos.
 
 Options:
   -n, --dry-run            Show planned changes without modifying any files
+  -c, --check              Dry-run drift check; exit 1 if any file/symlink differs
       --skip-windows       Only sync WSL2 files/symlinks (skip /mnt/c/Users/<User>)
       --win-user <Name>    Windows username under /mnt/c/Users (auto-detected by default)
       --with-tasks         Also run pc/windows/register-tasks.ps1 via powershell.exe
@@ -26,6 +29,11 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -n|--dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    -c|--check)
+      DRY_RUN=1
+      CHECK_MODE=1
       shift
       ;;
     --skip-windows)
@@ -60,8 +68,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 log() {
-  printf '%s
-' "$*"
+  printf '%s\n' "$*"
+}
+
+mark_drift() {
+  DRIFT_COUNT=$((DRIFT_COUNT + 1))
 }
 
 ensure_dir() {
@@ -70,7 +81,8 @@ ensure_dir() {
     return 0
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "[dry-run] mkdir -p $dir"
+    log "[drift] missing dir $dir"
+    mark_drift
   else
     mkdir -p "$dir"
     log "[ok] mkdir -p $dir"
@@ -94,10 +106,11 @@ ensure_symlink() {
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
+    mark_drift
     if [ -e "$link_path" ] || [ -L "$link_path" ]; then
-      log "[dry-run] replace $link_path -> $target"
+      log "[drift] replace $link_path -> $target"
     else
-      log "[dry-run] ln -s $target $link_path"
+      log "[drift] missing symlink $link_path -> $target"
     fi
     return 0
   fi
@@ -118,7 +131,8 @@ sync_copy() {
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "[dry-run] cp $src $dst"
+    mark_drift
+    log "[drift] copy differs: $src -> $dst"
     return 0
   fi
 
@@ -133,7 +147,8 @@ merge_json() {
 
   ensure_dir "$(dirname "$dst")"
 
-  python3 - "$template" "$dst" "$DRY_RUN" "$mode" <<'PY'
+  local rc=0
+  python3 - "$template" "$dst" "$DRY_RUN" "$mode" <<'PY' || rc=$?
 import json
 import os
 import pathlib
@@ -180,8 +195,8 @@ if merged == current and dst_path.exists():
     sys.exit(0)
 
 if dry_run:
-    print(f"[dry-run] merge json {template_path} -> {dst_path}")
-    sys.exit(0)
+    print(f"[drift] json differs: {template_path} -> {dst_path}")
+    sys.exit(10)
 
 rendered = json.dumps(merged, indent=2) + "\n"
 dst_path.parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +213,11 @@ finally:
 
 print(f"[updated] json {dst_path}")
 PY
+  if [ "$rc" -eq 10 ]; then
+    mark_drift
+  elif [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
 }
 
 detect_win_home() {
@@ -220,6 +240,7 @@ detect_win_home() {
 log "==> Syncing WSL2 symlinks & Antigravity/MCP configs"
 ensure_symlink "$REPO_ROOT/scripts/agent-code-run" "$HOME/bin/agent-code-run"
 ensure_symlink "$REPO_ROOT/scripts/agent-bus" "$HOME/bin/agent-bus"
+ensure_symlink "$REPO_ROOT/scripts/agy-run" "$HOME/bin/agy-run"
 ensure_symlink "$REPO_ROOT/pi/scripts/supermemory-mcp.py" "$HOME/.local/bin/supermemory-mcp.py"
 ensure_symlink "$REPO_ROOT/pc/gemini/GEMINI.md" "$HOME/.gemini/GEMINI.md"
 
@@ -251,9 +272,18 @@ if [ "$SKIP_WINDOWS" -eq 0 ] && [ -d /mnt/c/Users ]; then
       log "==> Registering Windows Scheduled Tasks"
       "$PS_EXE" -NoProfile -ExecutionPolicy Bypass -File "$WIN_SCRIPT"
     fi
-  else
+  elif [ "$CHECK_MODE" -eq 0 ]; then
     log "[info] Skipping Windows Scheduled Tasks (re-run with --with-tasks or run pc\windows\register-tasks.ps1 from an elevated PowerShell prompt)."
   fi
+fi
+
+if [ "$CHECK_MODE" -eq 1 ]; then
+  if [ "$DRIFT_COUNT" -gt 0 ]; then
+    log "DRIFT: $DRIFT_COUNT item(s) out of sync. Run ./pc/bootstrap.sh to reconcile."
+    exit 1
+  fi
+  log "OK: zero drift across PC/WSL2 symlinks and .gemini configs."
+  exit 0
 fi
 
 log "Done."

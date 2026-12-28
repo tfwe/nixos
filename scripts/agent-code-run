@@ -335,7 +335,7 @@ run_doctor() {
     alerts+=("Supermemory MCP script missing")
   fi
 
-  for link_name in agent-code-run agent-bus; do
+  for link_name in agent-code-run agent-bus agy-run; do
     local target
     target="$(readlink -f "$HOME/bin/$link_name" 2>/dev/null || true)"
     if [[ "$target" == "$HOME/nixos/scripts/$link_name" ]]; then
@@ -361,6 +361,36 @@ run_doctor() {
       alerts+=("missing config: $cfg")
     fi
   done
+
+  if [[ -x "$HOME/nixos/pc/bootstrap.sh" ]]; then
+    local bs_out
+    if bs_out="$("$HOME/nixos/pc/bootstrap.sh" --check 2>&1)"; then
+      echo "  [OK]   pc/bootstrap.sh --check: zero drift across PC/WSL2 symlinks & .gemini configs"
+    else
+      local drift_lines
+      drift_lines="$(printf '%s\n' "$bs_out" | grep -E '^\[drift\]' | tr '\n' '; ' | sed 's/[; ]*$//')"
+      echo "  [WARN] pc/bootstrap.sh --check detected drift: ${drift_lines:-run ./pc/bootstrap.sh}"
+      warns=$((warns + 1))
+      alerts+=("pc/bootstrap.sh drift: ${drift_lines:-out of sync}")
+    fi
+  fi
+
+  if [[ -x "$AGY_BIN" ]]; then
+    local pc_ver pi_ver
+    pc_ver="$("$AGY_BIN" --version 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+    pi_ver="$(ssh -o BatchMode=yes -o ConnectTimeout=5 pi "agy --version" 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+    if [[ -n "$pc_ver" && -n "$pi_ver" ]]; then
+      if [[ "$pc_ver" == "$pi_ver" ]]; then
+        echo "  [OK]   agy version parity: pc=$pc_ver == pi=$pi_ver"
+      else
+        echo "  [WARN] agy version skew: pc=$pc_ver vs pi=$pi_ver (update nixpkgs flake input if needed)"
+        warns=$((warns + 1))
+        alerts+=("agy version skew: pc=$pc_ver vs pi=$pi_ver")
+      fi
+    elif [[ -n "$pc_ver" ]]; then
+      echo "  [INFO] agy version: pc=$pc_ver (pi unreachable for parity check)"
+    fi
+  fi
 
   echo "==> Doctor summary: fails=$fails warns=$warns"
   if [[ "$POST_ALERT" == "1" && ( "$fails" -gt 0 || "$warns" -gt 0 ) ]] && command -v agent-bus >/dev/null 2>&1; then

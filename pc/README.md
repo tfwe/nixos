@@ -4,7 +4,7 @@ Declarative templates and an idempotent bootstrapper for the Windows + WSL2 (`Ub
 
 ## Layout
 
-- `pc/bootstrap.sh` — Idempotently links WSL2 scripts/configs and deep-merges Windows/WSL2 Antigravity & MCP JSON settings without clobbering machine-local keys (`remoteControlHostname`, `sidecars`, extra `trustedWorkspaces`).
+- `pc/bootstrap.sh` — Idempotently links WSL2 scripts/configs (`agent-code-run`, `agent-bus`, `agy-run`, `supermemory-mcp.py`, `GEMINI.md`) and deep-merges Windows/WSL2 Antigravity & MCP JSON settings without clobbering machine-local keys (`remoteControlHostname`, `sidecars`, extra `trustedWorkspaces`). Supports `--check` (exit `1` on drift, wired into `agent-code-run --doctor`).
 - `pc/gemini/GEMINI.md` — Shared thin-pointer global instructions (symlinked on WSL2, copied on Windows).
 - `pc/gemini/wsl/` — Native WSL2 templates (`mcp_config.json`, `config.json`, `antigravity-cli-settings.json`).
 - `pc/gemini/windows/` — Windows templates (`mcp_config.json`, `config.json`, `antigravity-cli-settings.json`).
@@ -14,6 +14,12 @@ Declarative templates and an idempotent bootstrapper for the Windows + WSL2 (`Ub
 > **Secrets boundary:** `~/.gemini/settings.json` (Gemini CLI) holds a local API key and is intentionally excluded from Git and untouched by `pc/bootstrap.sh`.
 
 ## Usage
+
+Check for drift (exits non-zero if anything differs):
+
+```bash
+./pc/bootstrap.sh --check
+```
 
 Preview changes without writing anything:
 
