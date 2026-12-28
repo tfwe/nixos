@@ -11,14 +11,20 @@ Canonical single source of truth for all agents interacting with Carlo's infrast
 
 ## 2. Unified Coding Pipeline (`scripts/agent-code-run`)
 - Chat/control agents act as **thin dispatchers** (avoid heavy multi-file editing inline to preserve quota and prevent drift).
-- **Vendor-neutral dispatch:** Never hardcode model slugs in prompts, skills, or docs. Pass an abstract capability tier (`--tier orchestrator | high | medium | fast | local`, default `orchestrator`) and let `agent-code-run` resolve live slugs at runtime against `agy models` with ranked fallbacks.
+- **Vendor-neutral & quota-safe dispatch:** Never hardcode model slugs in prompts, skills, or docs. Pass an abstract capability tier (`--tier orchestrator | high | medium | fast | local`, default `orchestrator`) and let `agent-code-run` resolve live slugs at runtime against `agy models`.
+  - **Hard quota guard:** Default tiers **never** auto-fallback to Carbon (`*carbon*`, bare `gemini-pro-orchestrator`) or Claude Opus (`claude-opus-*`). If no quota-safe model exists, `agent-code-run` fails loudly rather than burning heavy quota.
+- **Plain-English Carbon / Opus Opt-In (Only When Carlo Explicitly Asks):**
+  - *"Use carbon for planning"* (plan with Carbon, execute on quota-safe Neon or local `qwen4`): pass `--plan-tier carbon` (or `--plan-tier carbon-high`).
+  - *"Just plan this with carbon"* (read-only plan, no edits/PR): pass `--tier carbon --plan-only [--plan-out /tmp/plan.md]`.
+  - *"Use carbon for this task"* (full Carbon execution): pass `--tier carbon` (Orchestrator Carbon) or `--tier carbon-high` (single-agent Carbon High).
+  - *"Use opus"*: pass `--model claude-opus-5-5-high --allow-expensive`.
 - Write a compact 6-key task envelope (`TASK`, `FACTS`, `PATHS`, `OUTPUT`, `CHECK`, `CEILING`) to `/tmp/task_<slug>.md` and launch `agent-code-run` **detached** via `swe_job_start`:
   ```bash
   agent-code-run --from <agent> --repo ~/nixos --branch feat/<slug> --tier orchestrator --files <csv> --title "feat: <summary>" --task-file /tmp/task_<slug>.md --check "<verify-cmd>"
   ```
 - **Tier & backend behavior:**
-  - `--tier orchestrator` (default): resolves the top available orchestrator model dynamically for multi-file planning and delegation.
-  - `--tier high` / `medium` / `fast`: resolves the top live single-agent model for that tier; `--tier local` forces local `qwen4` (`llm-arbiter :8081`).
+  - `--tier orchestrator` (default): resolves the top available quota-safe orchestrator model dynamically for multi-file planning and delegation.
+  - `--tier high` / `medium` / `fast`: resolves the top live quota-safe single-agent model for that tier; `--tier local` forces local `qwen4` (`llm-arbiter :8081`).
   - With `--backend auto` and 1–2 `--files`, uses local `qwen4` when idle (with dynamically resolved `medium`/`high` plan/rescue models), otherwise falls back to `agy`.
 - **Drift & health check:** Run `agent-code-run --doctor` (or `agent-code-run --doctor --post-alert` from a scheduled check) to verify the active CLI binary, live model slugs for every tier, Supermemory MCP, symlinks, and config files.
 - **Enforced guardrails:**
