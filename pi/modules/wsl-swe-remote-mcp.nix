@@ -56,9 +56,14 @@ in
           "WSL_SWE_MCP_PORT=6769"
           "WSL_SWE_MCP_WSL_RUN=/run/current-system/sw/bin/wsl-run"
           "WSL_SWE_MCP_PC_SHELL=/run/current-system/sw/bin/pc-shell"
+          "WSL_SWE_MCP_OAUTH_STATE_FILE=/var/lib/wsl-swe-mcp-http/oauth-tokens.json"
+          "WSL_SWE_MCP_TOKEN_TTL_SECONDS=315360000"
+          "WSL_SWE_MCP_REFRESH_TTL_SECONDS=315360000"
           "PYTHONPATH=${mcpCoreDir}"
           "PYTHONUNBUFFERED=1"
         ];
+        StateDirectory = "wsl-swe-mcp-http";
+        StateDirectoryMode = "0700";
         EnvironmentFile = config.sops.templates."wsl-swe-mcp-http.env".path;
         ExecStart = "${pkgs.python3}/bin/python3 ${../scripts/wsl_swe_mcp_http.py} --host 127.0.0.1 --port 6769";
         Restart = "on-failure";

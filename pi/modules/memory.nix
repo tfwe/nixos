@@ -378,7 +378,7 @@ in
       User = "aimem";
       Group = "aimem";
       Environment = [
-        "SUPERMEMORY_BACKUP_SOPS_YAML=${../.sops.yaml}"
+        "SUPERMEMORY_BACKUP_SOPS_YAML=${../../.sops.yaml}"
       ];
       ReadWritePaths = [ "/var/lib/ai-memory" ];
       ExecStart = "${pkgs.python3}/bin/python3 ${aiMemScripts}/ai-mem-backup-drive.py --now";

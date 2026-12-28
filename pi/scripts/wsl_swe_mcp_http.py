@@ -139,6 +139,8 @@ def load_config_from_env() -> WslSweConfig:
         oauth_client_secret=(os.environ.get("WSL_SWE_MCP_OAUTH_CLIENT_SECRET") or "").strip(),
         token_ttl_seconds=_parse_int_env("WSL_SWE_MCP_TOKEN_TTL_SECONDS", 3600),
         code_ttl_seconds=_parse_int_env("WSL_SWE_MCP_CODE_TTL_SECONDS", 300),
+        oauth_state_path=(os.environ.get("WSL_SWE_MCP_OAUTH_STATE_FILE") or "").strip(),
+        refresh_ttl_seconds=_parse_int_env("WSL_SWE_MCP_REFRESH_TTL_SECONDS", 180 * 86_400),
         internal_bearer_token=(os.environ.get("WSL_SWE_MCP_INTERNAL_TOKEN") or "").strip(),
     )
 

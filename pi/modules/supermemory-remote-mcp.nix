@@ -64,6 +64,8 @@ in
           "PYTHONUNBUFFERED=1"
           "PYTHONPATH=${mcpCoreDir}"
           "SUPERMEMORY_MCP_OAUTH_STATE_FILE=/var/lib/supermemory-mcp-http/oauth-tokens.json"
+          "SUPERMEMORY_MCP_TOKEN_TTL_SECONDS=315360000"
+          "SUPERMEMORY_MCP_REFRESH_TTL_SECONDS=315360000"
         ];
         # Persist OAuth access/refresh token hashes so connector logins survive
         # restarts. StateDirectory is writable under ProtectSystem=strict.
