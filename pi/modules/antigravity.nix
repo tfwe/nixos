@@ -79,7 +79,7 @@ in
         printf '%s\n' '{"model":"Orchestrator (Neon)","trustedWorkspaces":["/home/carlo"]}' > /home/carlo/.gemini/antigravity-cli/settings.json
         chmod 0600 /home/carlo/.gemini/antigravity-cli/settings.json
       fi
-      ${pkgs.python3}/bin/python3 -c 'import json, pathlib; p=pathlib.Path("/home/carlo/.gemini/config/config.json"); d=json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}; u=d.setdefault("userSettings", {}); u.update({"autoExecutionPolicy":"CASCADE_COMMANDS_AUTO_EXECUTION_EAGER","enableTerminalSandbox":False,"nonWorkspaceFileAccessPolicy":"AGENT_SETTING_POLICY_ALLOW","permissionGrantsV2Migrated":True,"permissionPreset":"AGENT_PERMISSION_PRESET_TURBO","sandboxEnabledAtV2Migration":False}); p.write_text(json.dumps(d, indent=2)+"\\n")'
+      ${pkgs.python3}/bin/python3 -c 'import json, pathlib; p=pathlib.Path("/home/carlo/.gemini/config/config.json"); d=json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}; u=d.setdefault("userSettings", {}); u.update({"autoExecutionPolicy":"CASCADE_COMMANDS_AUTO_EXECUTION_EAGER","enableTerminalSandbox":False,"nonWorkspaceFileAccessPolicy":"AGENT_SETTING_POLICY_ALLOW","permissionGrantsV2Migrated":True,"permissionPreset":"AGENT_PERMISSION_PRESET_TURBO","sandboxEnabledAtV2Migration":False}); p.write_text(json.dumps(d, indent=2)+chr(10))'
       chmod 0600 /home/carlo/.gemini/config/config.json
     '';
     serviceConfig = {
