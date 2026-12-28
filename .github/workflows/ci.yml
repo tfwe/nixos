@@ -25,6 +25,8 @@ jobs:
             deadnix --fail .
             shellcheck hosts/xps-installer/install-xps.sh
           '
+          nix eval .#nixosConfigurations.pi.config.system.build.toplevel.drvPath
+          nix eval .#nixosConfigurations.pi-bootstrap.config.system.build.sdImage.drvPath
           nix eval .#nixosConfigurations.xps.config.system.build.toplevel.drvPath
           nix eval .#nixosConfigurations.pc.config.system.build.toplevel.drvPath
           nix eval .#nixosConfigurations.pc-wsl.config.system.build.toplevel.drvPath

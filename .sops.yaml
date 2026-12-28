@@ -3,6 +3,7 @@ keys:
   - &admin_pc_wsl age1a54dsklj57jmzaq2dspx8mmg0nrzrsnsxcukdzuktrwskavvzyyqm7rezd
   - &host_xps age1d4e29vjvp74wfdxj7yw520nz2fsc3ckeq9yv3qk3j920z9zzmgvs3xrsus
   - &host_pc_wsl age1malnslesp2a6fk5s68yfxqk574yvxgg9upkgpmjjhstjemssw9cq756xjr
+  - &host_pi age1lr48a32zm6jxvp33a6wun6f7zuwtvx2e8whq2fm2agw0z8gk9ehqalm645
 
 creation_rules:
   - path_regex: secrets/xps\.yaml$
@@ -12,3 +13,9 @@ creation_rules:
           - *admin_pc_wsl
           - *host_xps
           - *host_pc_wsl
+
+  - path_regex: pi/secrets/pi\.yaml$
+    key_groups:
+      - age:
+          - *admin_wsl
+          - *host_pi
