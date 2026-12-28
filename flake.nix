@@ -214,6 +214,7 @@
           ./pi/modules/memory.nix
           ./pi/modules/wol.nix
           ./pi/modules/hermes.nix
+          ./pi/modules/antigravity.nix
           ./pi/modules/watchdogs.nix
           ./pi/modules/comms.nix
           digest-board.nixosModules.default
