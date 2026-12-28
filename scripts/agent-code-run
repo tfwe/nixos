@@ -335,7 +335,7 @@ run_doctor() {
     alerts+=("Supermemory MCP script missing")
   fi
 
-  for link_name in agent-code-run agent-bus agy-run; do
+  for link_name in agent-code-run agent-bus agy-run agent-review; do
     local target
     target="$(readlink -f "$HOME/bin/$link_name" 2>/dev/null || true)"
     if [[ "$target" == "$HOME/nixos/scripts/$link_name" ]]; then

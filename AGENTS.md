@@ -5,6 +5,8 @@ Before making changes in `tfwe/nixos`, read the canonical operating protocol:
 - **Protocol:** [`docs/AGENT_PROTOCOL.md`](docs/AGENT_PROTOCOL.md)
 - **Unified coding runner:** [`scripts/agent-code-run`](scripts/agent-code-run) (symlinked at `~/bin/agent-code-run`)
 - **Cross-agent handoff bus:** [`scripts/agent-bus`](scripts/agent-bus) (symlinked at `~/bin/agent-bus`)
+- **Active invariants ledger:** [`docs/DECISIONS.md`](docs/DECISIONS.md) (enforced by [`pi/tests/test_pi_invariants.py`](pi/tests/test_pi_invariants.py))
+- **Layer-3 semantic reviewer:** [`scripts/agent-review`](scripts/agent-review) (symlinked at `~/bin/agent-review`, Claude Sonnet via Antigravity)
 
 ## Non-Negotiable Rules
 

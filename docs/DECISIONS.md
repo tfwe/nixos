@@ -1,0 +1,20 @@
+# Active Architectural Decisions (`tfwe/nixos`)
+
+Compact ledger of **load-bearing invariants** enforced in `tfwe/nixos`. Historical `tfwe/pi-nixos` war stories remain archived in the frozen `tfwe/pi-nixos` repo; only still-active constraints live here so coding and review agents stay grounded without context bloat.
+
+| ID | Invariant | Why | Ratchet |
+| :--- | :--- | :--- | :--- |
+| **A-01** | `tfwe/nixos` (`pi/`) is the sole active NixOS/Pi repo; `tfwe/pi-nixos` is frozen. | Prevents split-brain deploys and conflicting agent edits. | `AGENTS.md`, `pi/skills-core/`, `pi/tests/test_pi_invariants.py` |
+| **A-02** | Keep cached mainline `nixpkgs` kernel + `boot.loader.generic-extlinux-compatible.enable = true` on `pi`. | Uncached custom kernels trigger hours-long QEMU `aarch64` builds or unbootable SD images. | `pi/tests/test_pi_invariants.py` |
+| **A-03** | Keep `nix.settings.trusted-users = [ "root" "@wheel" ]` on `pi`. | Remote `nix run .#deploy -- pi` closure pushes from `pc` fail without trusted `@wheel`. | `pi/tests/test_pi_invariants.py` |
+| **A-04** | `rtl9210-usb-reset.service` MUST set `DefaultDependencies = false`. | Default boot deps created a systemd cycle that silently dropped SSH/PAM binaries after reboot. | `pi/tests/test_pi_invariants.py` |
+| **A-05** | `/mnt/ssd` MUST have `autoFormat = false` and `nofail` mount option. | Prevents wiping the 256 GB NVMe SSD or halting boot if the USB enclosure resets slowly. | `pi/tests/test_pi_invariants.py` |
+| **A-06** | Boot SD wear mitigation: `/` has `noatime,commit=60`, `/tmp` is tmpfs, and `journald` `Storage = volatile`. | Cuts flash write amplification on the Pi 4B boot SD card. | `pi/tests/test_pi_invariants.py` |
+| **A-07** | `supermemory.service`: keep `programs.nix-ld.enable = true`, read-only legacy `/etc/machine-id` bind mount, `LimitCORE = 0`, `IOAccounting = true`, and `IOWriteBandwidthMax = "/mnt/ssd 2M"`. | Preserves encrypted DB key continuity across NixOS reinstalls, blocks 7.6 GB Bun coredump stalls, and caps SSD burst writes. | `pi/tests/test_pi_invariants.py` |
+| **A-08** | Tailnet-only isolation: `services.samba.openFirewall = false` + `hosts allow = "100.64.0.0/10 127.0.0.1"`; Supermemory stays on `127.0.0.1:6767` behind `supermemory-tailscale-proxy`. | Zero LAN/public exposure while keeping local loopback probes working. | `pi/tests/test_pi_invariants.py`, `scripts/check.sh` |
+| **A-09** | `govee-lights.service` MUST order `after`/`wants` `bluetooth.service`. | Prevents boot-race `POWERED_OFF` worker death while `:8900` stays zombie-200. | `pi/tests/test_pi_invariants.py` |
+| **A-10** | MCP OAuth durability: both `supermemory-mcp-http` and `wsl-swe-mcp-http` persist 10-year (`315360000s`) tokens via `StateDirectory`. | Prevents remote Gemini/MCP disconnects on service restarts or deploys. | `pi/tests/test_pi_invariants.py` |
+| **A-11** | Dual-host Antigravity Remote Control runs Turbo (`toolPermission: "always-proceed"`, `enableTerminalSandbox: false`), declared on `pi` in `pi/modules/antigravity.nix` and templated on `pc` in `pc/gemini/`. | Keeps headless remote-control sessions autonomous on both `pc` and `pi`. | `pi/tests/test_pi_invariants.py`, `pc/bootstrap.sh --check` |
+| **A-12** | Hermes on `pi` defaults to `llm-arbiter` (`127.0.0.1:8081/v1`) and reaches `pc` via `ssh wsl-carlo`. | Keeps local GPU + WoL + cloud failover unified without legacy `wsl-run` shims. | `pi/tests/test_pi_invariants.py` |
+| **A-13** | `agent-code-run` resolves live `agy models` tiers dynamically with a hard quota guard (never auto-falls back to Carbon or Claude Opus without explicit opt-in) and monitors drift via `--doctor`. | Protects subscription quota and detects model/config/version skew early. | `scripts/agent-code-run --doctor`, `pc/bootstrap.sh --check` |
+| **A-14** | Cross-family semantic review (`scripts/agent-review`) runs read-only on Antigravity Claude Sonnet (`--mode plan`) against `AGENTS.md` and `docs/DECISIONS.md` before merging non-trivial PRs. | Decouples code generation (Gemini Neon) from critique (Claude Sonnet) at $0 extra API cost. | `scripts/agent-review` |

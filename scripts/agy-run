@@ -26,12 +26,22 @@ import sys
 import time
 
 import os
+import shutil
 
-AGY = os.environ.get("AGY_RUN_AGY", "/home/carlo/.local/bin/agy")
+AGY = (
+    os.environ.get("AGY_RUN_AGY")
+    or os.environ.get("AGY_BIN")
+    or shutil.which("agy")
+    or next(
+        (c for c in ("/mnt/c/Users/Carlo/AppData/Local/agy/bin/agy.exe", "/home/carlo/.local/bin/agy") if os.path.exists(c)),
+        "agy",
+    )
+)
 JOURNAL = os.environ.get("AGY_RUN_JOURNAL", "/home/carlo/.hermes/state/agy-usage.jsonl")
 
 
 def journal(entry):
+    os.makedirs(os.path.dirname(JOURNAL), exist_ok=True)
     with open(JOURNAL, "a", encoding="utf-8") as f:
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
