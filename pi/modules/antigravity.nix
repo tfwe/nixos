@@ -15,6 +15,7 @@ let
     3. **Canonical Protocol:** Before multi-step engineering or infrastructure tasks, read `~/nixos/docs/AGENT_PROTOCOL.md` on `pc` (or via GitHub `tfwe/nixos`) and check `ssh pc 'agent-bus latest'`.
     4. **Repo Boundaries:** `tfwe/nixos` (`pi/` subdirectory) is the ONLY active NixOS repo. `tfwe/pi-nixos` (`~/pi-nixos`) is a FROZEN portfolio piece—never edit or deploy from it.
     5. **Safety:** Never push directly to `main`, never run `nixos-rebuild switch` or `nix run .#deploy -- pi switch` without explicit approval from Carlo, and never print or commit secrets.
+    6. **Paid APIs & Secret Extraction:** Never extract API keys from `/run/secrets/`, `.env` files, or `sudo` reads, and never call paid third-party APIs (OpenRouter, OpenAI, Anthropic, etc.) without explicit per-task authorization from Carlo. Default to local models, subscriptions, or free tiers.
   '';
 
   piMcpConfig = pkgs.writeText "pi-mcp_config.json" (

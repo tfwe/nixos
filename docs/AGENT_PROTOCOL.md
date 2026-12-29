@@ -35,6 +35,7 @@ Canonical single source of truth for all agents interacting with Carlo's infrast
 - **PR-only:** Never push directly to `main` or force-push.
 - **Pi deploys:** Always run `nix run .#deploy -- pi test` before `nix run .#deploy -- pi switch`, always detached via `swe_job_start` (restarting Pi MCP services drops synchronous `swe_shell` calls), and **never** run `pi switch` or touch Tailscale/mounts/SOPS keys without explicit human approval.
 - **SOPS hygiene:** Never commit API keys, OAuth secrets, Tailscale `100.x.y.z` IPs, LAN IPs, `*.ts.net` hostnames, MACs, or personal data outside encrypted `pi/secrets/pi.yaml`.
+- **Paid APIs & secret extraction:** Never read `/run/secrets/*` or `.env` files (locally or via `ssh pi sudo ...`) to extract API keys, and never spend paid third-party API credits (OpenRouter, OpenAI, Anthropic, etc.) without explicit per-task authorization from Carlo in the current turn. Default to local GPU models, subscriptions, or free tiers.
 - **Messaging:** WhatsApp is strictly read-only; Gmail is draft-only.
 
 ## 4. Cross-Agent Communication & Memory
