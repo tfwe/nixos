@@ -2,6 +2,7 @@
 """Deterministic Nix-eval and structural invariant ratchets for tfwe/nixos (pi/)."""
 
 import json
+import os
 import pathlib
 import subprocess
 import unittest
@@ -23,13 +24,40 @@ def eval_pi_invariants() -> dict:
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"nix eval failed (rc={proc.returncode}):\n{proc.stderr.strip()}"
-        )
+        err = proc.stderr.strip()
+        if os.environ.get("CI") == "true" and "HTTP error 404" in err and "github.com/repos/tfwe/" in err:
+            raise unittest.SkipTest(
+                "Skipping Pi nix eval in GitHub Actions CI: private tfwe/* flake input unavailable with default GITHUB_TOKEN (full Nix eval runs locally on pc)."
+            )
+        raise RuntimeError(f"nix eval failed (rc={proc.returncode}):\n{err}")
     return json.loads(proc.stdout)
 
 
-class PiInvariantsTest(unittest.TestCase):
+class PiStaticInvariantsTest(unittest.TestCase):
+    """Fast structural invariants that always run in both GitHub Actions CI and locally."""
+
+    def test_a01_skills_core_points_to_tfwe_nixos(self) -> None:
+        triage = (
+            REPO_ROOT / "pi" / "skills-core" / "pi-nixos-issue-triage" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("tfwe/nixos", triage)
+        self.assertIn("ssh wsl-carlo", triage)
+        self.assertNotIn("wsl-run staged-run", triage)
+
+    def test_a11_antigravity_turbo_settings_declared(self) -> None:
+        agy_nix = (REPO_ROOT / "pi" / "modules" / "antigravity.nix").read_text(encoding="utf-8")
+        self.assertIn('"toolPermission":"always-proceed"', agy_nix)
+        self.assertIn('"enableTerminalSandbox":False', agy_nix)
+
+    def test_a12_hermes_defaults_to_llm_arbiter(self) -> None:
+        hermes_nix = (REPO_ROOT / "pi" / "modules" / "hermes.nix").read_text(encoding="utf-8")
+        self.assertIn("llm-arbiter", hermes_nix)
+        self.assertIn("127.0.0.1:8081/v1", hermes_nix)
+
+
+class PiNixEvalInvariantsTest(unittest.TestCase):
+    """Full Nix-evaluated Pi invariants (runs unconditionally on pc; skips in CI only on private input 404)."""
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.inv = eval_pi_invariants()
@@ -87,24 +115,8 @@ class PiInvariantsTest(unittest.TestCase):
         self.assertEqual(self.inv["smMcpStateDir"], "supermemory-mcp-http")
         self.assertEqual(self.inv["sweMcpStateDir"], "wsl-swe-mcp-http")
 
-    def test_a11_antigravity_remote_control_turbo(self) -> None:
+    def test_a11_antigravity_service_enabled(self) -> None:
         self.assertTrue(self.inv["agyEnable"])
-        agy_nix = (REPO_ROOT / "pi" / "modules" / "antigravity.nix").read_text(encoding="utf-8")
-        self.assertIn('"toolPermission":"always-proceed"', agy_nix)
-        self.assertIn('"enableTerminalSandbox":False', agy_nix)
-
-    def test_a12_hermes_defaults_to_llm_arbiter(self) -> None:
-        hermes_nix = (REPO_ROOT / "pi" / "modules" / "hermes.nix").read_text(encoding="utf-8")
-        self.assertIn("llm-arbiter", hermes_nix)
-        self.assertIn("127.0.0.1:8081/v1", hermes_nix)
-
-    def test_a01_skills_core_points_to_tfwe_nixos(self) -> None:
-        triage = (
-            REPO_ROOT / "pi" / "skills-core" / "pi-nixos-issue-triage" / "SKILL.md"
-        ).read_text(encoding="utf-8")
-        self.assertIn("tfwe/nixos", triage)
-        self.assertIn("ssh wsl-carlo", triage)
-        self.assertNotIn("wsl-run staged-run", triage)
 
 
 if __name__ == "__main__":

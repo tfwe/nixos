@@ -15,4 +15,5 @@ Before making changes in `tfwe/nixos`, read the canonical operating protocol:
 3. PR-only workflow: work on a fresh feature branch from `main` and open a Draft PR (`gh pr create --draft`). Never push directly to `main` or force-push.
 4. Never run `nix run .#deploy -- pi switch` without explicit approval from Carlo. Always run Pi deploys detached so MCP/SSH restarts do not interrupt active sessions.
 5. Never print or commit secrets (`sops`, `client.env`, tokens, Tailscale hostnames/IPs).
-6. Run `agent-review --base origin/main` (and post via `agent-review --pr <N> --post-pr <N>`) before marking any PR ready or requesting merge approval; resolve all `VERDICT: BLOCK` findings first.
+6. **Paid APIs & secret extraction:** Never read `/run/secrets/*` or `.env` files (locally or via `ssh pi sudo ...`) to extract API keys, and never spend paid third-party API credits (OpenRouter, OpenAI, Anthropic, etc.) without explicit per-task authorization from Carlo. Default to local GPU models, subscriptions, or free tiers.
+7. **Layer-3 semantic review:** Run `agent-review --base origin/main` (and post via `agent-review --pr <N> --post-pr <N>`) before marking any PR ready or requesting merge approval; resolve all `VERDICT: BLOCK` findings first.
