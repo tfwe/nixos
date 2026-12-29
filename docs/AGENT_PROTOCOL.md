@@ -31,6 +31,8 @@ Canonical single source of truth for all agents interacting with Carlo's infrast
   - Refuses `main`/`master`, refuses existing local branches unless `--reuse-branch` is passed, and blocks `~/pi-nixos`.
   - Rejects stray/junk/secret files (`*.bak`, `*.tmp`, `*.log`, `.env*`, `edit_*.py`, `*:Zone.Identifier`, stray `flake.lock`), enforces `--files` scope when provided, and always opens a **Draft PR** (`gh pr create --draft`).
 
+- **Layer-3 semantic review (mandatory before merge):** Before marking any PR ready or merging, run an independent read-only cross-family review via `agent-review --base origin/main` (Claude Sonnet on Carlo's Antigravity subscription, $0 extra API cost) and post the review to the PR with `agent-review --pr <N> --post-pr <N>`. Resolve all `VERDICT: BLOCK` findings (and any high-signal `WARN` items) before requesting merge approval.
+
 ## 3. Deploy & Security Boundaries
 - **PR-only:** Never push directly to `main` or force-push.
 - **Pi deploys:** Always run `nix run .#deploy -- pi test` before `nix run .#deploy -- pi switch`, always detached via `swe_job_start` (restarting Pi MCP services drops synchronous `swe_shell` calls), and **never** run `pi switch` or touch Tailscale/mounts/SOPS keys without explicit human approval.
