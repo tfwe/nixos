@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Layer-3 independent cross-family semantic reviewer using Antigravity Claude Sonnet
+# ($0 extra API cost — runs read-only via agy-run --mode plan on your Antigravity subscription).
+
+AGY_BIN="${AGY_BIN:-/mnt/c/Users/Carlo/AppData/Local/agy/bin/agy.exe}"
+BASE_REF="origin/main"
+PR_NUM=""
+STAGED=0
+EFFORT="medium"
+MODEL_OVERRIDE=""
+POST_PR=""
+DRY_RUN=0
+TIMEOUT_SEC=300
+MAX_DIFF_BYTES=120000
+
+usage() {
+  cat <<'EOF'
+Usage: agent-review [options]
+
+Run an independent, read-only semantic review of a diff against AGENTS.md and
+docs/DECISIONS.md using Claude Sonnet via your Antigravity subscription.
+
+Options:
+      --base <ref>       Git base ref to diff against (default: origin/main)
+      --staged           Review only staged changes (git diff --cached)
+      --pr <N>           Review a GitHub PR diff via gh pr diff <N>
+      --effort <lvl>     Claude Sonnet effort: low | medium | high (default: medium)
+      --model <slug>     Override reviewer model slug (must exist in agy models)
+      --post-pr <N>      Post the review output as a comment on GitHub PR <N>
+      --timeout <sec>    agy-run timeout in seconds (default: 300)
+  -n, --dry-run          Resolve model and show diff size without calling agy-run
+  -h, --help             Show this help
+
+Exit codes:
+  0  VERDICT: PASS or WARN (or --dry-run)
+  1  VERDICT: BLOCK
+  2  Usage / environment / reviewer execution error
+EOF
+}
+
+need_val() {
+  if [[ "$2" -lt 2 ]]; then
+    echo "ERROR: $1 requires a value" >&2
+    usage >&2
+    exit 2
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --base) need_val "$1" "$#"; BASE_REF="$2"; shift 2 ;;
+    --staged) STAGED=1; shift ;;
+    --pr) need_val "$1" "$#"; PR_NUM="$2"; shift 2 ;;
+    --effort) need_val "$1" "$#"; EFFORT="$2"; shift 2 ;;
+    --model) need_val "$1" "$#"; MODEL_OVERRIDE="$2"; shift 2 ;;
+    --post-pr) need_val "$1" "$#"; POST_PR="$2"; shift 2 ;;
+    --timeout) need_val "$1" "$#"; TIMEOUT_SEC="$2"; shift 2 ;;
+    -n|--dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$EFFORT" in
+  low|medium|high) ;;
+  *) echo "ERROR: --effort must be low, medium, or high (got: $EFFORT)" >&2; exit 2 ;;
+esac
+
+if ! [[ "$TIMEOUT_SEC" =~ ^[0-9]+$ ]] || [[ "$TIMEOUT_SEC" -le 0 ]]; then
+  echo "ERROR: --timeout must be a positive integer (got: $TIMEOUT_SEC)" >&2
+  exit 2
+fi
+
+if [[ ! -x "$AGY_BIN" ]]; then
+  if command -v agy >/dev/null 2>&1; then
+    AGY_BIN="$(command -v agy)"
+  else
+    echo "ERROR: agy binary not found at $AGY_BIN and not on PATH" >&2
+    exit 2
+  fi
+fi
+export AGY_RUN_AGY="$AGY_BIN"
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [[ -x "$REPO_ROOT/scripts/agy-run" ]]; then
+  AGY_RUN_BIN="$REPO_ROOT/scripts/agy-run"
+elif command -v agy-run >/dev/null 2>&1; then
+  AGY_RUN_BIN="$(command -v agy-run)"
+else
+  echo "ERROR: agy-run not found in $REPO_ROOT/scripts/ or on PATH" >&2
+  exit 2
+fi
+
+resolve_claude_sonnet() {
+  local want_effort="$1"
+  local override="$2"
+  local models_raw
+  models_raw="$("$AGY_BIN" models 2>/dev/null | tr -d '\r' || true)"
+  python3 - "$want_effort" "$override" "$models_raw" <<'PY'
+import re
+import sys
+
+effort = sys.argv[1].lower()
+override = sys.argv[2].strip()
+raw = sys.argv[3]
+
+slugs = []
+for line in raw.splitlines():
+    line = line.strip()
+    if not line or line.startswith("Fetching"):
+        continue
+    slug = line.split("\t", 1)[0].split()[0]
+    if slug and re.match(r"^[a-z0-9][a-z0-9._-]+$", slug):
+        slugs.append(slug)
+
+if not slugs:
+    raise SystemExit("ERROR: Could not fetch live models from agy models")
+
+if override:
+    if override not in slugs:
+        raise SystemExit(f"ERROR: Requested model '{override}' not found in live agy models")
+    print(override)
+    sys.exit(0)
+
+# Match claude-sonnet-<major>-<minor>-<effort> (prefer highest version number)
+pat = re.compile(rf"^claude-sonnet-([0-9]+)-([0-9]+)-{re.escape(effort)}$")
+matches = []
+for s in slugs:
+    m = pat.match(s)
+    if m:
+        matches.append(((int(m.group(1)), int(m.group(2))), s))
+
+if matches:
+    matches.sort(reverse=True)
+    print(matches[0][1])
+    sys.exit(0)
+
+# Fallback to any claude-sonnet model
+any_sonnet = [s for s in slugs if s.startswith("claude-sonnet-")]
+if any_sonnet:
+    print(f"WARN: No claude-sonnet-*-{effort} found; falling back to {any_sonnet[0]}", file=sys.stderr)
+    print(any_sonnet[0])
+    sys.exit(0)
+
+raise SystemExit("ERROR: No claude-sonnet-* model found in live agy models")
+PY
+}
+
+if ! REVIEW_MODEL="$(resolve_claude_sonnet "$EFFORT" "$MODEL_OVERRIDE")"; then
+  exit 2
+fi
+
+TMP_DIR="$(mktemp -d /tmp/agent-review.XXXXXX)"
+chmod 700 "$TMP_DIR"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+DIFF_FILE="$TMP_DIR/diff.patch"
+if [[ -n "$PR_NUM" ]]; then
+  gh pr diff "$PR_NUM" > "$DIFF_FILE"
+  DIFF_LABEL="PR #$PR_NUM"
+elif [[ "$STAGED" -eq 1 ]]; then
+  git diff --cached > "$DIFF_FILE"
+  DIFF_LABEL="staged changes"
+else
+  git diff "$BASE_REF"...HEAD > "$DIFF_FILE"
+  if [[ ! -s "$DIFF_FILE" ]]; then
+    git diff > "$DIFF_FILE"
+    DIFF_LABEL="working tree"
+  else
+    DIFF_LABEL="$BASE_REF...HEAD"
+  fi
+fi
+
+DIFF_BYTES="$(wc -c < "$DIFF_FILE")"
+if [[ "$DIFF_BYTES" -eq 0 ]]; then
+  echo "INFO: Empty diff ($DIFF_LABEL); nothing to review."
+  exit 0
+fi
+
+TRUNCATED=0
+if [[ "$DIFF_BYTES" -gt "$MAX_DIFF_BYTES" ]]; then
+  TRUNCATED=1
+  echo "WARN: Diff ($DIFF_BYTES bytes) exceeds MAX_DIFF_BYTES ($MAX_DIFF_BYTES); truncating input to reviewer." >&2
+fi
+
+echo "==> [agent-review] model=$REVIEW_MODEL scope=$DIFF_LABEL bytes=$DIFF_BYTES truncated=$TRUNCATED"
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] Would run read-only semantic review via $AGY_RUN_BIN --mode plan --model $REVIEW_MODEL"
+  exit 0
+fi
+
+PROMPT_FILE="$TMP_DIR/prompt.md"
+{
+  cat <<'HEADER'
+You are an independent, read-only senior staff engineer performing a **Layer-3 semantic code review** in a fresh context window. Do NOT edit any files or run mutating commands.
+
+Evaluate the diff strictly against:
+1. Repository rules (`AGENTS.md`) and active invariants (`docs/DECISIONS.md`) below.
+2. Security & secrets hygiene (zero plaintext tokens, API keys, OAuth secrets, Tailscale `100.x.y.z` IPs, LAN IPs, MAC addresses, or hardcoded Windows SIDs).
+3. Subtle bugs, shell/Nix/Python edge cases, drift risks, or missing verification.
+
+Format your response concisely as:
+- First line (required): `VERDICT: PASS` | `VERDICT: WARN` | `VERDICT: BLOCK`
+- `## Findings` — bullet list citing exact `file:line` and invariant ID (`A-01`..`A-14`) when relevant, or `- None.` if clean.
+- `## Missing Tests / Follow-ups` — only concrete, high-signal gaps (or `- None.`).
+
+Be direct and skip filler or praise.
+HEADER
+
+  if [[ -f "$REPO_ROOT/AGENTS.md" ]]; then
+    printf '\n---\n### AGENTS.md\n'
+    cat "$REPO_ROOT/AGENTS.md"
+  fi
+  if [[ -f "$REPO_ROOT/docs/DECISIONS.md" ]]; then
+    printf '\n---\n### docs/DECISIONS.md\n'
+    cat "$REPO_ROOT/docs/DECISIONS.md"
+  fi
+
+  printf '\n---\n### Diff (%s)\n```diff\n' "$DIFF_LABEL"
+  head -c "$MAX_DIFF_BYTES" "$DIFF_FILE"
+  if [[ "$TRUNCATED" -eq 1 ]]; then
+    printf '\n... [TRUNCATED: %d of %d bytes omitted; flag partial review in findings] ...\n' "$((DIFF_BYTES - MAX_DIFF_BYTES))" "$DIFF_BYTES"
+  fi
+  printf '\n```\n'
+} > "$PROMPT_FILE"
+
+OUT_FILE="$TMP_DIR/review.md"
+if ! "$AGY_RUN_BIN" --mode plan --model "$REVIEW_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC" < "$PROMPT_FILE" | tee "$OUT_FILE"; then
+  echo "ERROR: agy-run failed during semantic review." >&2
+  exit 2
+fi
+
+if [[ -n "$POST_PR" ]]; then
+  COMMENT_FILE="$TMP_DIR/comment.md"
+  {
+    # shellcheck disable=SC2016
+    printf '### Semantic Review (`%s` via Antigravity)\n\n' "$REVIEW_MODEL"
+    if [[ "$TRUNCATED" -eq 1 ]]; then
+      printf '> **Note:** Diff was truncated at %d of %d bytes.\n\n' "$MAX_DIFF_BYTES" "$DIFF_BYTES"
+    fi
+    cat "$OUT_FILE"
+  } > "$COMMENT_FILE"
+  gh pr comment "$POST_PR" --body-file "$COMMENT_FILE"
+  echo "==> Posted semantic review to PR #$POST_PR"
+fi
+
+if grep -qE '^VERDICT:[[:space:]]*BLOCK([[:space:]]|$)' "$OUT_FILE"; then
+  exit 1
+elif grep -qE '^VERDICT:[[:space:]]*(PASS|WARN)([[:space:]]|$)' "$OUT_FILE"; then
+  exit 0
+else
+  echo "ERROR: Reviewer output did not contain a valid VERDICT: PASS|WARN|BLOCK line." >&2
+  exit 2
+fi
