@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Manage the isolated `pc-coder` Antigravity Remote Control daemon on pc (WSL2).
+
+Runs a dedicated `agy.exe remote-control serve` instance under an isolated
+Windows USERPROFILE (`C:\\Users\\Carlo\\.agy-pc-coder`) so agent coder runs
+appear under their own `pc-coder` device in the Antigravity native app without
+touching the primary `pc` daemon (`\\AntigravityCliDaemon`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+AGY_BIN = (
+    os.environ.get("AGY_RUN_AGY")
+    or os.environ.get("AGY_BIN")
+    or "/mnt/c/Users/Carlo/AppData/Local/agy/bin/agy.exe"
+)
+WIN_PROFILE = os.environ.get("PC_CODER_WIN_PROFILE", r"C:\Users\Carlo\.agy-pc-coder")
+WSL_PROFILE = pathlib.Path(
+    os.environ.get("PC_CODER_WSL_PROFILE", "/mnt/c/Users/Carlo/.agy-pc-coder")
+)
+SRC_GEMINI = pathlib.Path(
+    os.environ.get("PC_CODER_SRC_GEMINI", "/mnt/c/Users/Carlo/.gemini")
+)
+HOSTNAME = os.environ.get("PC_CODER_HOSTNAME", "pc-coder")
+LOG_PATH = pathlib.Path(
+    os.environ.get(
+        "PC_CODER_DAEMON_LOG",
+        os.path.expanduser("~/.local/state/pc-coder-daemon.log"),
+    )
+)
+DEFAULT_TRUSTED = [
+    r"C:\Users\Carlo",
+    r"\\wsl.localhost\Ubuntu\home\carlo",
+    r"\\wsl.localhost\Ubuntu\home\carlo\nixos",
+    r"\\wsl.localhost\Ubuntu\home\carlo\genealogy-pipeline",
+]
+
+
+def make_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["USERPROFILE"] = WIN_PROFILE
+    existing = [
+        p for p in env.get("WSLENV", "").split(":")
+        if p and p.split("/")[0] != "USERPROFILE"
+    ]
+    existing.append("USERPROFILE")
+    env["WSLENV"] = ":".join(existing)
+    return env
+
+
+def _copy_if_newer(src: pathlib.Path, dst: pathlib.Path) -> None:
+    if not src.exists():
+        return
+    if not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def sync_profile(trust_dirs: list[str] | None = None) -> None:
+    dst_gemini = WSL_PROFILE / ".gemini"
+    dst_cfg_dir = dst_gemini / "config"
+    dst_cli_dir = dst_gemini / "antigravity-cli"
+    dst_cfg_dir.mkdir(parents=True, exist_ok=True)
+    dst_cli_dir.mkdir(parents=True, exist_ok=True)
+
+    _copy_if_newer(
+        SRC_GEMINI / "antigravity-cli" / "antigravity-oauth-token",
+        dst_cli_dir / "antigravity-oauth-token",
+    )
+    _copy_if_newer(
+        SRC_GEMINI / "config" / "mcp_config.json",
+        dst_cfg_dir / "mcp_config.json",
+    )
+
+    cfg_path = dst_cfg_dir / "config.json"
+    src_cfg_path = SRC_GEMINI / "config" / "config.json"
+    cfg: dict = {}
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+    elif src_cfg_path.exists():
+        try:
+            cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+
+    user_settings = cfg.setdefault("userSettings", {})
+    user_settings["cliRemoteControlHostname"] = HOSTNAME
+    user_settings["remoteControlHostname"] = HOSTNAME
+    user_settings["remoteControlEnabled"] = True
+    user_settings.setdefault(
+        "autoExecutionPolicy", "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER"
+    )
+    user_settings.setdefault("permissionPreset", "AGENT_PERMISSION_PRESET_TURBO")
+    user_settings.setdefault("enableTerminalSandbox", False)
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    settings_path = dst_cli_dir / "settings.json"
+    settings: dict = {}
+    if settings_path.exists():
+        try:
+            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+        except Exception:
+            settings = {}
+    settings.setdefault("model", "Orchestrator (Neon)")
+    settings["toolPermission"] = "always-proceed"
+    settings["enableTerminalSandbox"] = False
+    trusted = set(settings.get("trustedWorkspaces", []))
+    trusted.update(DEFAULT_TRUSTED)
+    for d in trust_dirs or []:
+        if d:
+            trusted.add(d)
+    settings["trustedWorkspaces"] = sorted(trusted)
+    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+
+
+def parse_server_status() -> tuple[bool, bool, int | None, str]:
+    proc = subprocess.run(
+        [AGY_BIN, "server", "status"],
+        env=make_env(),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    running = "Status: running" in out
+    auth_ok = "Auth: ok" in out
+    m = re.search(r"Active turns:\s*(\d+)", out)
+    active = int(m.group(1)) if m else None
+    return running, auth_ok, active, out.strip()
+
+
+def cmd_ensure(trust_dirs: list[str], wait_seconds: int) -> int:
+    sync_profile(trust_dirs)
+    running, auth_ok, _, raw = parse_server_status()
+    if running and auth_ok:
+        return 0
+
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOG_PATH, "a", encoding="utf-8") as logf:
+        subprocess.Popen(
+            [AGY_BIN, "remote-control", "serve"],
+            env=make_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    deadline = time.monotonic() + wait_seconds
+    last_raw = raw
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        running, auth_ok, _, last_raw = parse_server_status()
+        if running and auth_ok:
+            return 0
+
+    print(
+        f"pc-coder-daemon: failed to start within {wait_seconds}s:\n{last_raw}",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def cmd_stop() -> int:
+    info_path = (
+        WSL_PROFILE / ".gemini" / "antigravity-cli" / "daemon" / "cli-server.json"
+    )
+    if not info_path.exists():
+        print("pc-coder-daemon: not running (no cli-server.json)")
+        return 0
+    try:
+        pid = int(json.loads(info_path.read_text(encoding="utf-8")).get("pid", 0))
+    except Exception as exc:
+        print(f"pc-coder-daemon: cannot read pid: {exc}", file=sys.stderr)
+        return 1
+    if pid <= 0:
+        print("pc-coder-daemon: invalid pid", file=sys.stderr)
+        return 1
+    res = subprocess.run(
+        ["/mnt/c/Windows/System32/taskkill.exe", "/PID", str(pid), "/T", "/F"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if res.returncode != 0:
+        print((res.stderr or res.stdout).strip(), file=sys.stderr)
+        return res.returncode
+    print(f"pc-coder-daemon: stopped PID {pid}")
+    return 0
+
+
+def cmd_status() -> int:
+    running, auth_ok, active, raw = parse_server_status()
+    print(raw)
+    return 0 if (running and auth_ok) else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Manage the isolated pc-coder agy daemon")
+    ap.add_argument(
+        "action",
+        choices=["ensure", "start", "status", "stop", "sync"],
+        default="status",
+        nargs="?",
+    )
+    ap.add_argument("--trust-dir", action="append", default=[])
+    ap.add_argument("--wait", type=int, default=15)
+    args = ap.parse_args()
+
+    if args.action in ("ensure", "start"):
+        return cmd_ensure(args.trust_dir, args.wait)
+    if args.action == "sync":
+        sync_profile(args.trust_dir)
+        return 0
+    if args.action == "stop":
+        return cmd_stop()
+    return cmd_status()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

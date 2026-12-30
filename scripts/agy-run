@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """agy-run: run one whole task through Google Antigravity's `agy` CLI (ToS-sanctioned
 task-executor shape, 2026-12-01 terms rewrite). NOT a model proxy: agy runs its own
-agent loop and returns a finished answer; this wrapper just frames one `-p` call.
+agent loop and returns a finished answer; this wrapper frames either a `-p` call or
+(when `--server-profile pc-coder` / `AGY_RUN_SERVER_PROFILE=pc-coder` is set) a live
+`--server -i` turn attached to the dedicated `pc-coder` Remote Control daemon.
 
 Usage:
   agy-run "prompt"              # prompt as argument
@@ -14,6 +16,7 @@ Options:
   --timeout S    print-mode time limit in seconds (default 300)
   --yes          pass --dangerously-skip-permissions (auto-approve tool permissions)
   --no-remote-control  do not pass --remote-control (or set AGY_RUN_REMOTE_CONTROL=0)
+  --server-profile P   dispatch live via dedicated daemon profile (e.g. pc-coder; or AGY_RUN_SERVER_PROFILE)
 Stdout: the answer text (or, with --schema, the parsed JSON object, pretty-printed).
 Journal: appends one JSONL line per call to ~/.hermes/state/agy-usage.jsonl (AGY_RUN_JOURNAL) and live start/end events to ~/.hermes/state/agy-live.jsonl (AGY_RUN_LIVE_JOURNAL)
 Exit: 0 on success; non-zero with the captured error on agy failure or timeout.
@@ -21,12 +24,15 @@ Exit: 0 on success; non-zero with the captured error on agy failure or timeout.
 import argparse
 import datetime
 import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
-
-import os
-import shutil
 
 AGY = (
     os.environ.get("AGY_RUN_AGY")
@@ -39,6 +45,10 @@ AGY = (
 )
 JOURNAL = os.environ.get("AGY_RUN_JOURNAL", "/home/carlo/.hermes/state/agy-usage.jsonl")
 LIVE_JOURNAL = os.environ.get("AGY_RUN_LIVE_JOURNAL", "/home/carlo/.hermes/state/agy-live.jsonl")
+PC_CODER_WIN_PROFILE = os.environ.get("PC_CODER_WIN_PROFILE", r"C:\Users\Carlo\.agy-pc-coder")
+PC_CODER_WSL_PROFILE = pathlib.Path(
+    os.environ.get("PC_CODER_WSL_PROFILE", "/mnt/c/Users/Carlo/.agy-pc-coder")
+)
 
 
 def journal_live(entry):
@@ -69,6 +79,226 @@ def flatten_usage(result):
     return out
 
 
+def _pc_coder_env():
+    env = os.environ.copy()
+    env["USERPROFILE"] = PC_CODER_WIN_PROFILE
+    existing = [
+        p for p in env.get("WSLENV", "").split(":")
+        if p and p.split("/")[0] != "USERPROFILE"
+    ]
+    existing.append("USERPROFILE")
+    env["WSLENV"] = ":".join(existing)
+    return env
+
+
+def _read_transcript(transcript_path):
+    response_text = ""
+    num_turns = 0
+    usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
+    has_done = False
+    try:
+        text = transcript_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return has_done, response_text, num_turns, usage
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("type") == "PLANNER_RESPONSE":
+            num_turns += 1
+            if obj.get("status") == "DONE":
+                has_done = True
+            content = obj.get("content")
+            if isinstance(content, str) and content.strip():
+                response_text = content
+        if obj.get("source") == "MODEL":
+            for k in ("input_tokens", "cache_read_tokens", "output_tokens"):
+                val = obj.get(k)
+                if isinstance(val, int):
+                    usage[k] += val
+    return has_done, response_text, num_turns, usage
+
+
+def _server_active_turns(env):
+    try:
+        proc = subprocess.run(
+            [AGY, "server", "status"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        m = re.search(r"Active turns:\s*(\d+)", out)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _run_via_pc_coder(args, prompt, win_cwd, run_id):
+    """Run one turn attached to the persistent `pc-coder` daemon via `--server -i`."""
+    daemon_bin = shutil.which("pc-coder-daemon") or str(
+        pathlib.Path(__file__).resolve().parent / "pc-coder-daemon"
+    )
+    ensure_cmd = [daemon_bin, "ensure"]
+    if win_cwd:
+        ensure_cmd += ["--trust-dir", win_cwd]
+    ensure_res = subprocess.run(ensure_cmd, capture_output=True, text=True, timeout=30)
+    if ensure_res.returncode != 0:
+        raise RuntimeError(
+            f"pc-coder-daemon ensure failed: {(ensure_res.stderr or ensure_res.stdout).strip()}"
+        )
+
+    env = _pc_coder_env()
+    brain_dir = PC_CODER_WSL_PROFILE / ".gemini" / "antigravity-cli" / "brain"
+    before_cids = (
+        {p.name for p in brain_dir.iterdir() if p.is_dir()}
+        if brain_dir.exists()
+        else set()
+    )
+
+    prompt_file = None
+    cli_prompt = prompt
+    if len(prompt) > 24000:
+        scratch_dir = PC_CODER_WSL_PROFILE / ".gemini" / "antigravity-cli" / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = scratch_dir / f"prompt-{run_id}.txt"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        win_prompt_path = subprocess.check_output(
+            ["wslpath", "-w", str(prompt_file)], text=True, timeout=5
+        ).strip()
+        cli_prompt = (
+            f"Read the complete instructions in {win_prompt_path} and execute them verbatim."
+        )
+
+    cmd = [
+        AGY,
+        "--server",
+        "--model", args.model,
+        "--mode", args.mode,
+    ]
+    if args.effort:
+        cmd += ["--effort", args.effort]
+    if args.yes:
+        cmd += ["--dangerously-skip-permissions"]
+    if win_cwd:
+        cmd += ["--add-dir", win_cwd]
+    cmd += ["-i", cli_prompt]
+
+    payload_fd, payload_path = tempfile.mkstemp(prefix="agy-pccoder-", suffix=".json")
+    os.close(payload_fd)
+    pathlib.Path(payload_path).write_text(
+        json.dumps({"cmd": cmd, "cwd": os.getcwd()}), encoding="utf-8"
+    )
+
+    sess = f"pccoder-{run_id}"
+    runner_py = (
+        "import json, os, subprocess, sys; "
+        "d=json.load(open(sys.argv[1])); "
+        "os.chdir(d['cwd']); "
+        "subprocess.run(d['cmd'])"
+    )
+    tmux_cmd = (
+        f"WSLENV={shlex.quote(env['WSLENV'])} "
+        f"USERPROFILE={shlex.quote(env['USERPROFILE'])} "
+        f"python3 -c {shlex.quote(runner_py)} {shlex.quote(payload_path)}"
+    )
+
+    start_mono = time.monotonic()
+    cid = None
+    saw_active = False
+    idle_streak = 0
+    try:
+        subprocess.run(
+            ["tmux", "new-session", "-d", "-s", sess, "-x", "120", "-y", "40", tmux_cmd],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        deadline = start_mono + args.timeout
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            if cid is None and brain_dir.exists():
+                new_dirs = [
+                    p for p in brain_dir.iterdir()
+                    if p.is_dir() and p.name not in before_cids
+                ]
+                if new_dirs:
+                    new_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                    cid = new_dirs[0].name
+
+            active = _server_active_turns(env)
+            if active is not None and active >= 1:
+                saw_active = True
+                idle_streak = 0
+                continue
+
+            has_done = False
+            if cid is not None:
+                tp = brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+                has_done, _, _, _ = _read_transcript(tp)
+
+            if active == 0 and (saw_active or has_done):
+                idle_streak += 1
+                if idle_streak >= 2:
+                    break
+
+            has_sess = subprocess.run(
+                ["tmux", "has-session", "-t", sess],
+                capture_output=True,
+            ).returncode == 0
+            if not has_sess:
+                time.sleep(0.5)
+                break
+        else:
+            raise subprocess.TimeoutExpired(cmd, args.timeout)
+    finally:
+        subprocess.run(["tmux", "kill-session", "-t", sess], capture_output=True)
+        try:
+            os.unlink(payload_path)
+        except OSError:
+            pass
+        if prompt_file is not None:
+            try:
+                prompt_file.unlink()
+            except OSError:
+                pass
+
+    if cid is None and brain_dir.exists():
+        new_dirs = [
+            p for p in brain_dir.iterdir()
+            if p.is_dir() and p.name not in before_cids
+        ]
+        if new_dirs:
+            new_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            cid = new_dirs[0].name
+
+    if cid is None:
+        raise RuntimeError("pc-coder session exited without creating a conversation")
+
+    tp = brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+    # Brief settle wait in case transcript flush trails active_turns==0 by a beat
+    for _ in range(6):
+        has_done, response_text, num_turns, usage = _read_transcript(tp)
+        if has_done or response_text:
+            break
+        time.sleep(0.5)
+
+    return {
+        "status": "success",
+        "conversation_id": cid,
+        "response": response_text,
+        "num_turns": num_turns,
+        "duration_seconds": round(time.monotonic() - start_mono, 2),
+        "usage": usage,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("prompt", nargs="?")
@@ -79,6 +309,7 @@ def main():
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--no-remote-control", action="store_true")
+    ap.add_argument("--server-profile", default=os.environ.get("AGY_RUN_SERVER_PROFILE", ""))
     ap.add_argument("--raw-json", action="store_true",
                     help="print the full agy result JSON instead of just the answer")
     args = ap.parse_args()
@@ -90,36 +321,26 @@ def main():
         print("agy-run: empty prompt (pass as argument or stdin)", file=sys.stderr)
         sys.exit(2)
 
-    cmd = [
-        AGY,
-        "--model", args.model,
-        "--mode", args.mode,
-        "--output-format", "json",
-        "--print-timeout", f"{args.timeout}s",
-    ]
-    if args.effort:
-        cmd += ["--effort", args.effort]
-
-    if args.schema:
-        cmd += ["--json-schema", args.schema]
     remote_control = (
         not args.no_remote_control
         and os.environ.get("AGY_RUN_REMOTE_CONTROL", "1") != "0"
     )
-    if args.yes:
-        cmd += ["--dangerously-skip-permissions"]
-    if remote_control:
-        cmd += ["--remote-control"]
-    if AGY.lower().endswith(".exe") and "--add-dir" not in cmd:
+    win_cwd = ""
+    if AGY.lower().endswith(".exe"):
         try:
             win_cwd = subprocess.check_output(
                 ["wslpath", "-w", os.getcwd()], text=True, timeout=5
             ).strip()
-            if win_cwd:
-                cmd += ["--add-dir", win_cwd]
         except Exception:
-            pass
-    cmd += ["-p", prompt]
+            win_cwd = ""
+
+    use_pc_coder = (
+        args.server_profile == "pc-coder"
+        and remote_control
+        and AGY.lower().endswith(".exe")
+        and not args.schema
+        and bool(shutil.which("tmux"))
+    )
 
     entry = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -129,36 +350,82 @@ def main():
         "schema": args.schema,
         "skip_permissions": bool(args.yes),
         "remote_control": remote_control,
+        "server_profile": "pc-coder" if use_pc_coder else "",
     }
     run_id = f"{os.getpid()}-{int(time.time())}"
-    journal_live({"event": "start", "run_id": run_id, "timestamp": entry["timestamp"], "model": args.model, "mode": args.mode, "remote_control": remote_control})
+    journal_live({
+        "event": "start",
+        "run_id": run_id,
+        "timestamp": entry["timestamp"],
+        "model": args.model,
+        "mode": args.mode,
+        "remote_control": remote_control,
+        "server_profile": entry["server_profile"],
+    })
     wall_start = time.monotonic()
     status = "error"
     result = {}
     error_text = ""
 
     try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout + 30)
-        wall = round(time.monotonic() - wall_start, 2)
-        entry["wall_seconds"] = wall
-        if proc.returncode == 0:
-            if proc.stderr:
-                sys.stderr.write(proc.stderr)
+        if use_pc_coder:
             try:
-                result = json.loads(proc.stdout)
-            except json.JSONDecodeError as e:
-                status = "parse_error"
-                error_text = f"agy stdout not JSON: {e}: head={proc.stdout[:200]!r}"
-            else:
+                result = _run_via_pc_coder(args, prompt, win_cwd, run_id)
+                entry["wall_seconds"] = round(time.monotonic() - wall_start, 2)
                 status = result.get("status", "unknown").lower()
                 entry["conversation_id"] = result.get("conversation_id")
                 entry["num_turns"] = result.get("num_turns")
                 if "duration_seconds" in result:
                     entry["duration_seconds"] = result["duration_seconds"]
                 entry.update(flatten_usage(result))
+            except subprocess.TimeoutExpired:
+                raise
+            except Exception as exc:
+                status = "pc_coder_error"
+                error_text = str(exc)[:800]
+                entry["wall_seconds"] = round(time.monotonic() - wall_start, 2)
         else:
-            status = "agy_error"
-            error_text = (proc.stderr.strip() or proc.stdout.strip())[:800]
+            cmd = [
+                AGY,
+                "--model", args.model,
+                "--mode", args.mode,
+                "--output-format", "json",
+                "--print-timeout", f"{args.timeout}s",
+            ]
+            if args.effort:
+                cmd += ["--effort", args.effort]
+            if args.schema:
+                cmd += ["--json-schema", args.schema]
+            if args.yes:
+                cmd += ["--dangerously-skip-permissions"]
+            if remote_control:
+                cmd += ["--remote-control"]
+            if win_cwd and "--add-dir" not in cmd:
+                cmd += ["--add-dir", win_cwd]
+            cmd += ["-p", prompt]
+
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout + 30)
+            wall = round(time.monotonic() - wall_start, 2)
+            entry["wall_seconds"] = wall
+            if proc.returncode == 0:
+                if proc.stderr:
+                    sys.stderr.write(proc.stderr)
+                try:
+                    result = json.loads(proc.stdout)
+                except json.JSONDecodeError as e:
+                    status = "parse_error"
+                    error_text = f"agy stdout not JSON: {e}: head={proc.stdout[:200]!r}"
+                else:
+                    status = result.get("status", "unknown").lower()
+                    entry["conversation_id"] = result.get("conversation_id")
+                    entry["num_turns"] = result.get("num_turns")
+                    if "duration_seconds" in result:
+                        entry["duration_seconds"] = result["duration_seconds"]
+                    entry.update(flatten_usage(result))
+            else:
+                status = "agy_error"
+                error_text = (proc.stderr.strip() or proc.stdout.strip())[:800]
+
         entry["status"] = status
         entry["error"] = error_text
         journal(entry)
@@ -186,12 +453,21 @@ def main():
         status = "timeout"
         entry["wall_seconds"] = round(time.monotonic() - wall_start, 2)
         entry["status"] = "timeout"
-        entry["error"] = f"agy did not finish within {args.timeout}s print-timeout"
+        entry["error"] = f"agy did not finish within {args.timeout}s timeout"
         journal(entry)
         print(f"agy-run: {entry['error']}", file=sys.stderr)
         sys.exit(1)
     finally:
-        journal_live({"event": "end", "run_id": run_id, "timestamp": datetime.datetime.now().isoformat(timespec="seconds"), "model": args.model, "mode": args.mode, "status": status, "wall_seconds": entry.get("wall_seconds", round(time.monotonic() - wall_start, 2))})
+        journal_live({
+            "event": "end",
+            "run_id": run_id,
+            "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
+            "model": args.model,
+            "mode": args.mode,
+            "status": status,
+            "server_profile": entry["server_profile"],
+            "wall_seconds": entry.get("wall_seconds", round(time.monotonic() - wall_start, 2)),
+        })
 
 
 if __name__ == "__main__":
