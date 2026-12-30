@@ -99,6 +99,7 @@
           8770 # jobsearch-serve
           8900 # govee-lights
           9119 # hermes-dashboard
+          9120 # hermes-mcp-sandbox
           9130 # digest-board
         ];
       };
@@ -248,6 +249,15 @@
 
   # ADR D-89 / D-92: WSL2 SWE MCP backend on 127.0.0.1:6769 (/mcp, loopback-only, zero Funnel exposure) federated behind supermemory-mcp-http (127.0.0.1:6768); reuses wsl_swe_mcp_oauth_client_secret in secrets/pi.yaml as shared WSL_SWE_MCP_INTERNAL_TOKEN.
   services.wslSweRemoteMcp.enable = true;
+
+  sops.templates."hermes-mcp-sandbox.env" = {
+    owner = "carlo";
+    group = "users";
+    mode = "0400";
+    content = ''
+      OPENROUTER_API_KEY=${config.sops.placeholder.supermemory_openai_api_key}
+    '';
+  };
 
   environment.systemPackages = with pkgs; [ vim git htop usbutils ];
   system.stateVersion = "26.11";
