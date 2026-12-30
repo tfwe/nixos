@@ -22,7 +22,9 @@ Journal: appends one JSONL line per call to ~/.hermes/state/agy-usage.jsonl (AGY
 Exit: 0 on success; non-zero with the captured error on agy failure or timeout.
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import json
 import os
 import pathlib
@@ -49,6 +51,20 @@ PC_CODER_WIN_PROFILE = os.environ.get("PC_CODER_WIN_PROFILE", r"C:\Users\Carlo\.
 PC_CODER_WSL_PROFILE = pathlib.Path(
     os.environ.get("PC_CODER_WSL_PROFILE", "/mnt/c/Users/Carlo/.agy-pc-coder")
 )
+PC_CODER_RUN_LOCK = pathlib.Path(
+    os.environ.get("PC_CODER_RUN_LOCK", os.path.expanduser("~/.local/state/pc-coder-run.lock"))
+)
+
+
+@contextlib.contextmanager
+def _pc_coder_run_lock():
+    PC_CODER_RUN_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(PC_CODER_RUN_LOCK, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def journal_live(entry):
@@ -147,7 +163,10 @@ def _run_via_pc_coder(args, prompt, win_cwd, run_id):
     ensure_cmd = [daemon_bin, "ensure"]
     if win_cwd:
         ensure_cmd += ["--trust-dir", win_cwd]
-    ensure_res = subprocess.run(ensure_cmd, capture_output=True, text=True, timeout=30)
+    try:
+        ensure_res = subprocess.run(ensure_cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("pc-coder-daemon ensure timed out after 30s") from exc
     if ensure_res.returncode != 0:
         raise RuntimeError(
             f"pc-coder-daemon ensure failed: {(ensure_res.stderr or ensure_res.stdout).strip()}"
@@ -155,148 +174,176 @@ def _run_via_pc_coder(args, prompt, win_cwd, run_id):
 
     env = _pc_coder_env()
     brain_dir = PC_CODER_WSL_PROFILE / ".gemini" / "antigravity-cli" / "brain"
-    before_cids = (
-        {p.name for p in brain_dir.iterdir() if p.is_dir()}
-        if brain_dir.exists()
-        else set()
-    )
 
-    prompt_file = None
-    cli_prompt = prompt
-    if len(prompt) > 24000:
-        scratch_dir = PC_CODER_WSL_PROFILE / ".gemini" / "antigravity-cli" / "scratch"
-        scratch_dir.mkdir(parents=True, exist_ok=True)
-        prompt_file = scratch_dir / f"prompt-{run_id}.txt"
-        prompt_file.write_text(prompt, encoding="utf-8")
-        win_prompt_path = subprocess.check_output(
-            ["wslpath", "-w", str(prompt_file)], text=True, timeout=5
-        ).strip()
-        cli_prompt = (
-            f"Read the complete instructions in {win_prompt_path} and execute them verbatim."
+    with _pc_coder_run_lock():
+        before_cids = (
+            {p.name for p in brain_dir.iterdir() if p.is_dir()}
+            if brain_dir.exists()
+            else set()
         )
 
-    cmd = [
-        AGY,
-        "--server",
-        "--model", args.model,
-        "--mode", args.mode,
-    ]
-    if args.effort:
-        cmd += ["--effort", args.effort]
-    if args.yes:
-        cmd += ["--dangerously-skip-permissions"]
-    if win_cwd:
-        cmd += ["--add-dir", win_cwd]
-    cmd += ["-i", cli_prompt]
+        prompt_file = None
+        cli_prompt = prompt
+        if len(prompt) > 24000:
+            scratch_dir = PC_CODER_WSL_PROFILE / ".gemini" / "antigravity-cli" / "scratch"
+            scratch_dir.mkdir(parents=True, exist_ok=True)
+            prompt_file = scratch_dir / f"prompt-{run_id}.txt"
+            prompt_file.write_text(prompt, encoding="utf-8")
+            win_prompt_path = subprocess.check_output(
+                ["wslpath", "-w", str(prompt_file)], text=True, timeout=5
+            ).strip()
+            cli_prompt = (
+                f"Read the complete instructions in {win_prompt_path} and execute them verbatim."
+            )
 
-    payload_fd, payload_path = tempfile.mkstemp(prefix="agy-pccoder-", suffix=".json")
-    os.close(payload_fd)
-    pathlib.Path(payload_path).write_text(
-        json.dumps({"cmd": cmd, "cwd": os.getcwd()}), encoding="utf-8"
-    )
-
-    sess = f"pccoder-{run_id}"
-    runner_py = (
-        "import json, os, subprocess, sys; "
-        "d=json.load(open(sys.argv[1])); "
-        "os.chdir(d['cwd']); "
-        "subprocess.run(d['cmd'])"
-    )
-    tmux_cmd = (
-        f"WSLENV={shlex.quote(env['WSLENV'])} "
-        f"USERPROFILE={shlex.quote(env['USERPROFILE'])} "
-        f"python3 -c {shlex.quote(runner_py)} {shlex.quote(payload_path)}"
-    )
-
-    start_mono = time.monotonic()
-    cid = None
-    saw_active = False
-    idle_streak = 0
-    try:
-        subprocess.run(
-            ["tmux", "new-session", "-d", "-s", sess, "-x", "120", "-y", "40", tmux_cmd],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        deadline = start_mono + args.timeout
-        while time.monotonic() < deadline:
-            time.sleep(1.0)
-            if cid is None and brain_dir.exists():
-                new_dirs = [
-                    p for p in brain_dir.iterdir()
-                    if p.is_dir() and p.name not in before_cids
-                ]
-                if new_dirs:
-                    new_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-                    cid = new_dirs[0].name
-
-            active = _server_active_turns(env)
-            if active is not None and active >= 1:
-                saw_active = True
-                idle_streak = 0
-                continue
-
-            has_done = False
-            if cid is not None:
-                tp = brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
-                has_done, _, _, _ = _read_transcript(tp)
-
-            if active == 0 and (saw_active or has_done):
-                idle_streak += 1
-                if idle_streak >= 2:
-                    break
-
-            has_sess = subprocess.run(
-                ["tmux", "has-session", "-t", sess],
-                capture_output=True,
-            ).returncode == 0
-            if not has_sess:
-                time.sleep(0.5)
-                break
-        else:
-            raise subprocess.TimeoutExpired(cmd, args.timeout)
-    finally:
-        subprocess.run(["tmux", "kill-session", "-t", sess], capture_output=True)
-        try:
-            os.unlink(payload_path)
-        except OSError:
-            pass
-        if prompt_file is not None:
-            try:
-                prompt_file.unlink()
-            except OSError:
-                pass
-
-    if cid is None and brain_dir.exists():
-        new_dirs = [
-            p for p in brain_dir.iterdir()
-            if p.is_dir() and p.name not in before_cids
+        cmd = [
+            AGY,
+            "--server",
+            "--model", args.model,
+            "--mode", args.mode,
         ]
-        if new_dirs:
-            new_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            cid = new_dirs[0].name
+        if args.effort:
+            cmd += ["--effort", args.effort]
+        if args.yes:
+            cmd += ["--dangerously-skip-permissions"]
+        if win_cwd:
+            cmd += ["--add-dir", win_cwd]
+        cmd += ["-i", cli_prompt]
 
-    if cid is None:
-        raise RuntimeError("pc-coder session exited without creating a conversation")
+        payload_fd, payload_path = tempfile.mkstemp(prefix="agy-pccoder-", suffix=".json")
+        os.close(payload_fd)
+        rc_path = payload_path + ".rc"
+        pathlib.Path(payload_path).write_text(
+            json.dumps({"cmd": cmd, "cwd": os.getcwd(), "rc_path": rc_path}),
+            encoding="utf-8",
+        )
 
-    tp = brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
-    # Brief settle wait in case transcript flush trails active_turns==0 by a beat
-    for _ in range(6):
-        has_done, response_text, num_turns, usage = _read_transcript(tp)
-        if has_done or response_text:
-            break
-        time.sleep(0.5)
+        sess = f"pccoder-{run_id}"
+        runner_py = (
+            "import json, os, pathlib, subprocess, sys; "
+            "d=json.load(open(sys.argv[1])); "
+            "os.chdir(d['cwd']); "
+            "r=subprocess.run(d['cmd']); "
+            "pathlib.Path(d['rc_path']).write_text(str(r.returncode))"
+        )
+        tmux_cmd = (
+            f"WSLENV={shlex.quote(env['WSLENV'])} "
+            f"USERPROFILE={shlex.quote(env['USERPROFILE'])} "
+            f"python3 -c {shlex.quote(runner_py)} {shlex.quote(payload_path)}"
+        )
 
-    return {
-        "status": "success",
-        "conversation_id": cid,
-        "response": response_text,
-        "num_turns": num_turns,
-        "duration_seconds": round(time.monotonic() - start_mono, 2),
-        "usage": usage,
-    }
+        start_mono = time.monotonic()
+        cid = None
+        saw_active = False
+        idle_streak = 0
+        timed_out = False
+        try:
+            subprocess.run(
+                ["tmux", "new-session", "-d", "-s", sess, "-x", "120", "-y", "40", tmux_cmd],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            deadline = start_mono + args.timeout
+            while time.monotonic() < deadline:
+                time.sleep(1.0)
+                if cid is None and brain_dir.exists():
+                    new_dirs = [
+                        p for p in brain_dir.iterdir()
+                        if p.is_dir() and p.name not in before_cids
+                    ]
+                    if new_dirs:
+                        new_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                        cid = new_dirs[0].name
+
+                active = _server_active_turns(env)
+                if active is not None and active >= 1:
+                    saw_active = True
+                    idle_streak = 0
+                    continue
+
+                has_done = False
+                if cid is not None:
+                    tp = brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+                    has_done, _, _, _ = _read_transcript(tp)
+
+                if active == 0 and (saw_active or has_done):
+                    idle_streak += 1
+                    if idle_streak >= 2:
+                        break
+
+                has_sess = subprocess.run(
+                    ["tmux", "has-session", "-t", sess],
+                    capture_output=True,
+                ).returncode == 0
+                if not has_sess:
+                    time.sleep(0.5)
+                    break
+            else:
+                timed_out = True
+                # Ask agy.exe to cancel the active turn cleanly before tearing down tmux
+                subprocess.run(["tmux", "send-keys", "-t", sess, "C-c"], capture_output=True)
+                time.sleep(1.5)
+                subprocess.run(["tmux", "send-keys", "-t", sess, "C-c"], capture_output=True)
+                time.sleep(0.5)
+                raise subprocess.TimeoutExpired(cmd, args.timeout)
+        finally:
+            subprocess.run(["tmux", "kill-session", "-t", sess], capture_output=True)
+            child_rc = None
+            if os.path.exists(rc_path):
+                try:
+                    child_rc = int(pathlib.Path(rc_path).read_text(encoding="utf-8").strip())
+                except Exception:
+                    child_rc = None
+            for p in (payload_path, rc_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            if prompt_file is not None and not timed_out:
+                try:
+                    prompt_file.unlink()
+                except OSError:
+                    pass
+
+        if cid is None and brain_dir.exists():
+            new_dirs = [
+                p for p in brain_dir.iterdir()
+                if p.is_dir() and p.name not in before_cids
+            ]
+            if new_dirs:
+                new_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                cid = new_dirs[0].name
+
+        if cid is None:
+            raise RuntimeError(
+                f"pc-coder session exited without creating a conversation (child_rc={child_rc})"
+            )
+
+        tp = brain_dir / cid / ".system_generated" / "logs" / "transcript_full.jsonl"
+        has_done, response_text, num_turns, usage = False, "", 0, {}
+        for _ in range(6):
+            has_done, response_text, num_turns, usage = _read_transcript(tp)
+            if has_done and response_text:
+                break
+            time.sleep(0.5)
+
+        if child_rc not in (None, 0):
+            raise RuntimeError(f"pc-coder agy.exe exited with code {child_rc} (conversation_id={cid})")
+        if not has_done and not response_text:
+            raise RuntimeError(
+                f"pc-coder conversation {cid} finished with no completed planner response"
+            )
+
+        return {
+            "status": "success",
+            "conversation_id": cid,
+            "response": response_text,
+            "num_turns": num_turns,
+            "duration_seconds": round(time.monotonic() - start_mono, 2),
+            "usage": usage,
+        }
 
 
 def main():

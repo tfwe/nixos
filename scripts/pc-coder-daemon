@@ -9,6 +9,8 @@ touching the primary `pc` daemon (`\\AntigravityCliDaemon`).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import pathlib
@@ -16,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 AGY_BIN = (
@@ -37,12 +40,27 @@ LOG_PATH = pathlib.Path(
         os.path.expanduser("~/.local/state/pc-coder-daemon.log"),
     )
 )
+LOCK_PATH = pathlib.Path(
+    os.environ.get(
+        "PC_CODER_DAEMON_LOCK",
+        os.path.expanduser("~/.local/state/pc-coder-daemon.lock"),
+    )
+)
 DEFAULT_TRUSTED = [
-    r"C:\Users\Carlo",
-    r"\\wsl.localhost\Ubuntu\home\carlo",
     r"\\wsl.localhost\Ubuntu\home\carlo\nixos",
     r"\\wsl.localhost\Ubuntu\home\carlo\genealogy-pipeline",
 ]
+
+
+@contextlib.contextmanager
+def daemon_lock():
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_PATH, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def make_env() -> dict[str, str]:
@@ -57,15 +75,32 @@ def make_env() -> dict[str, str]:
     return env
 
 
-def _copy_if_newer(src: pathlib.Path, dst: pathlib.Path) -> None:
+def _atomic_write_json(path: pathlib.Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _copy_if_newer(src: pathlib.Path, dst: pathlib.Path, force: bool = False) -> None:
     if not src.exists():
         return
-    if not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime:
+    if force or not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
 
-def sync_profile(trust_dirs: list[str] | None = None) -> None:
+def sync_profile(trust_dirs: list[str] | None = None, force_token: bool = False) -> None:
     dst_gemini = WSL_PROFILE / ".gemini"
     dst_cfg_dir = dst_gemini / "config"
     dst_cli_dir = dst_gemini / "antigravity-cli"
@@ -75,6 +110,7 @@ def sync_profile(trust_dirs: list[str] | None = None) -> None:
     _copy_if_newer(
         SRC_GEMINI / "antigravity-cli" / "antigravity-oauth-token",
         dst_cli_dir / "antigravity-oauth-token",
+        force=force_token,
     )
     _copy_if_newer(
         SRC_GEMINI / "config" / "mcp_config.json",
@@ -86,16 +122,23 @@ def sync_profile(trust_dirs: list[str] | None = None) -> None:
     cfg: dict = {}
     if cfg_path.exists():
         try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded
         except Exception:
             cfg = {}
     elif src_cfg_path.exists():
         try:
-            cfg = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+            loaded = json.loads(src_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg = loaded
         except Exception:
             cfg = {}
 
-    user_settings = cfg.setdefault("userSettings", {})
+    user_settings = cfg.get("userSettings")
+    if not isinstance(user_settings, dict):
+        user_settings = {}
+        cfg["userSettings"] = user_settings
     user_settings["cliRemoteControlHostname"] = HOSTNAME
     user_settings["remoteControlHostname"] = HOSTNAME
     user_settings["remoteControlEnabled"] = True
@@ -104,28 +147,31 @@ def sync_profile(trust_dirs: list[str] | None = None) -> None:
     )
     user_settings.setdefault("permissionPreset", "AGENT_PERMISSION_PRESET_TURBO")
     user_settings.setdefault("enableTerminalSandbox", False)
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(cfg_path, cfg)
 
     settings_path = dst_cli_dir / "settings.json"
     settings: dict = {}
     if settings_path.exists():
         try:
-            settings = json.loads(settings_path.read_text(encoding="utf-8"))
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                settings = loaded
         except Exception:
             settings = {}
     settings.setdefault("model", "Orchestrator (Neon)")
-    settings["toolPermission"] = "always-proceed"
-    settings["enableTerminalSandbox"] = False
-    trusted = set(settings.get("trustedWorkspaces", []))
+    settings.setdefault("toolPermission", "always-proceed")
+    settings.setdefault("enableTerminalSandbox", False)
+    existing_trusted = settings.get("trustedWorkspaces")
+    trusted = set(existing_trusted) if isinstance(existing_trusted, list) else set()
     trusted.update(DEFAULT_TRUSTED)
     for d in trust_dirs or []:
         if d:
             trusted.add(d)
     settings["trustedWorkspaces"] = sorted(trusted)
-    settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(settings_path, settings)
 
 
-def parse_server_status() -> tuple[bool, bool, int | None, str]:
+def parse_server_status() -> tuple[bool, bool, int | None, int | None, str]:
     proc = subprocess.run(
         [AGY_BIN, "server", "status"],
         env=make_env(),
@@ -136,61 +182,36 @@ def parse_server_status() -> tuple[bool, bool, int | None, str]:
     out = (proc.stdout or "") + (proc.stderr or "")
     running = "Status: running" in out
     auth_ok = "Auth: ok" in out
-    m = re.search(r"Active turns:\s*(\d+)", out)
-    active = int(m.group(1)) if m else None
-    return running, auth_ok, active, out.strip()
+    m_turns = re.search(r"Active turns:\s*(\d+)", out)
+    active = int(m_turns.group(1)) if m_turns else None
+    m_pid = re.search(r"^PID:\s*(\d+)", out, re.MULTILINE)
+    pid = int(m_pid.group(1)) if m_pid else None
+    return running, auth_ok, active, pid, out.strip()
 
 
-def cmd_ensure(trust_dirs: list[str], wait_seconds: int) -> int:
-    sync_profile(trust_dirs)
-    running, auth_ok, _, raw = parse_server_status()
-    if running and auth_ok:
+def _is_agy_pid(pid: int) -> bool:
+    res = subprocess.run(
+        ["/mnt/c/Windows/System32/tasklist.exe", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return "agy.exe" in (res.stdout or "").lower()
+
+
+def _stop_unlocked() -> int:
+    running, _, _, status_pid, _ = parse_server_status()
+    if not running or not status_pid:
+        print("pc-coder-daemon: not running")
         return 0
-
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOG_PATH, "a", encoding="utf-8") as logf:
-        subprocess.Popen(
-            [AGY_BIN, "remote-control", "serve"],
-            env=make_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=logf,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
+    if not _is_agy_pid(status_pid):
+        print(
+            f"pc-coder-daemon: refusing to kill PID {status_pid} (not agy.exe)",
+            file=sys.stderr,
         )
-
-    deadline = time.monotonic() + wait_seconds
-    last_raw = raw
-    while time.monotonic() < deadline:
-        time.sleep(0.5)
-        running, auth_ok, _, last_raw = parse_server_status()
-        if running and auth_ok:
-            return 0
-
-    print(
-        f"pc-coder-daemon: failed to start within {wait_seconds}s:\n{last_raw}",
-        file=sys.stderr,
-    )
-    return 1
-
-
-def cmd_stop() -> int:
-    info_path = (
-        WSL_PROFILE / ".gemini" / "antigravity-cli" / "daemon" / "cli-server.json"
-    )
-    if not info_path.exists():
-        print("pc-coder-daemon: not running (no cli-server.json)")
-        return 0
-    try:
-        pid = int(json.loads(info_path.read_text(encoding="utf-8")).get("pid", 0))
-    except Exception as exc:
-        print(f"pc-coder-daemon: cannot read pid: {exc}", file=sys.stderr)
-        return 1
-    if pid <= 0:
-        print("pc-coder-daemon: invalid pid", file=sys.stderr)
         return 1
     res = subprocess.run(
-        ["/mnt/c/Windows/System32/taskkill.exe", "/PID", str(pid), "/T", "/F"],
+        ["/mnt/c/Windows/System32/taskkill.exe", "/PID", str(status_pid), "/T", "/F"],
         capture_output=True,
         text=True,
         timeout=15,
@@ -198,12 +219,54 @@ def cmd_stop() -> int:
     if res.returncode != 0:
         print((res.stderr or res.stdout).strip(), file=sys.stderr)
         return res.returncode
-    print(f"pc-coder-daemon: stopped PID {pid}")
+    print(f"pc-coder-daemon: stopped PID {status_pid}")
     return 0
 
 
+def cmd_ensure(trust_dirs: list[str], wait_seconds: int) -> int:
+    with daemon_lock():
+        running, auth_ok, _, _, raw = parse_server_status()
+        sync_profile(trust_dirs, force_token=(running and not auth_ok))
+        if running and auth_ok:
+            return 0
+        if running and not auth_ok:
+            _stop_unlocked()
+            time.sleep(0.5)
+
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as logf:
+            subprocess.Popen(
+                [AGY_BIN, "remote-control", "serve"],
+                env=make_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=logf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+
+        deadline = time.monotonic() + wait_seconds
+        last_raw = raw
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            running, auth_ok, _, _, last_raw = parse_server_status()
+            if running and auth_ok:
+                return 0
+
+        print(
+            f"pc-coder-daemon: failed to start within {wait_seconds}s:\n{last_raw}",
+            file=sys.stderr,
+        )
+        return 1
+
+
+def cmd_stop() -> int:
+    with daemon_lock():
+        return _stop_unlocked()
+
+
 def cmd_status() -> int:
-    running, auth_ok, active, raw = parse_server_status()
+    running, auth_ok, _, _, raw = parse_server_status()
     print(raw)
     return 0 if (running and auth_ok) else 1
 
@@ -223,7 +286,8 @@ def main() -> int:
     if args.action in ("ensure", "start"):
         return cmd_ensure(args.trust_dir, args.wait)
     if args.action == "sync":
-        sync_profile(args.trust_dir)
+        with daemon_lock():
+            sync_profile(args.trust_dir)
         return 0
     if args.action == "stop":
         return cmd_stop()
