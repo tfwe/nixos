@@ -41,6 +41,7 @@ AGY_EFFORT="${AGENT_CODE_AGY_EFFORT:-}"
 CHECK_CMD=""
 TIMEOUT_SEC="600"
 REMOTE_CONTROL="${AGENT_CODE_RUN_REMOTE_CONTROL:-1}"
+SERVER_PROFILE="${AGENT_CODE_RUN_SERVER_PROFILE:-pc-coder}"
 CALLER="agent"
 DRY_RUN="0"
 ALLOW_FROZEN="0"
@@ -338,7 +339,7 @@ run_doctor() {
     alerts+=("Supermemory MCP script missing")
   fi
 
-  for link_name in agent-code-run agent-bus agy-run agent-review; do
+  for link_name in agent-code-run agent-bus agy-run agent-review pc-coder-daemon; do
     local target
     target="$(readlink -f "$HOME/bin/$link_name" 2>/dev/null || true)"
     if [[ "$target" == "$HOME/nixos/scripts/$link_name" ]]; then
@@ -454,7 +455,7 @@ Produce a concise, concrete, file-by-file implementation plan covering:
 $TASK_TEXT
 EOF
   PLAN_ARGS=(--mode plan --model "$PLAN_MODEL" --yes --timeout "$TIMEOUT_SEC")
-  if [[ "$REMOTE_CONTROL" == "0" ]]; then PLAN_ARGS+=(--no-remote-control); fi
+  if [[ "$REMOTE_CONTROL" == "0" ]]; then PLAN_ARGS+=(--no-remote-control); elif [[ -n "$SERVER_PROFILE" ]]; then PLAN_ARGS+=(--server-profile "$SERVER_PROFILE"); fi
   if [[ -n "$AGY_EFFORT" && "$PLAN_MODEL" != *orchestrator* ]]; then
     PLAN_ARGS+=(--effort "$AGY_EFFORT")
   fi
@@ -547,7 +548,7 @@ $TASK_TEXT
 EOF
   echo "==> Stage 1/2: Planning with --plan-tier $PLAN_TIER (model=$PLAN_MODEL)..."
   PLAN_STAGE_ARGS=(--mode plan --model "$PLAN_MODEL" --yes --timeout "$TIMEOUT_SEC")
-  if [[ "$REMOTE_CONTROL" == "0" ]]; then PLAN_STAGE_ARGS+=(--no-remote-control); fi
+  if [[ "$REMOTE_CONTROL" == "0" ]]; then PLAN_STAGE_ARGS+=(--no-remote-control); elif [[ -n "$SERVER_PROFILE" ]]; then PLAN_STAGE_ARGS+=(--server-profile "$SERVER_PROFILE"); fi
   agy-run "${PLAN_STAGE_ARGS[@]}" < "$PLAN_PROMPT" > "$PLAN_RESULT"
   GENERATED_PLAN="$(cat "$PLAN_RESULT")"
   if [[ -n "$PLAN_OUT" ]]; then
@@ -598,10 +599,11 @@ if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
   AGY_PLAN_MODEL="$PLAN_SLUG" \
   AGY_RESCUE_MODEL="$RESCUE_SLUG" \
   AGY_RUN_REMOTE_CONTROL="$REMOTE_CONTROL" \
+  AGY_RUN_SERVER_PROFILE="$([[ "$REMOTE_CONTROL" == "0" ]] && echo "" || echo "$SERVER_PROFILE")" \
   staged-coder --repo "$REPO_REAL" --branch "$BRANCH" --title "$PR_TITLE" --prompt-file "$PROMPT_OUT" --dry-run
 else
   AGY_ARGS=(--mode accept-edits --model "$AGY_MODEL" --yes --timeout "$TIMEOUT_SEC")
-  if [[ "$REMOTE_CONTROL" == "0" ]]; then AGY_ARGS+=(--no-remote-control); fi
+  if [[ "$REMOTE_CONTROL" == "0" ]]; then AGY_ARGS+=(--no-remote-control); elif [[ -n "$SERVER_PROFILE" ]]; then AGY_ARGS+=(--server-profile "$SERVER_PROFILE"); fi
   if [[ -n "$AGY_EFFORT" && "$AGY_MODEL" != *orchestrator* ]]; then
     AGY_ARGS+=(--effort "$AGY_EFFORT")
   fi
