@@ -36,12 +36,15 @@ HTML_TEMPLATE = (
 def tail_jsonl(path: Path, limit: int = 10, *, max_bytes: int = 65536) -> list[dict[str, Any]]:
     if not path.exists() or limit <= 0:
         return []
-    size = path.stat().st_size
-    read_size = min(size, max_bytes)
-    with path.open("rb") as f:
-        if size > read_size:
-            f.seek(size - read_size)
-        chunk = f.read(read_size).decode("utf-8", errors="replace")
+    try:
+        size = path.stat().st_size
+        read_size = min(size, max_bytes)
+        with path.open("rb") as f:
+            if size > read_size:
+                f.seek(size - read_size)
+            chunk = f.read(read_size).decode("utf-8", errors="replace")
+    except OSError:
+        return []
     lines = chunk.splitlines()
     if size > read_size and lines:
         lines = lines[1:]
@@ -118,18 +121,18 @@ def main() -> None:
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            if self.path.startswith("/health"):
-                body = b'{"ok": true}'
-                ctype = "application/json"
-            else:
+            route = self.path.split("?", 1)[0]
+            if route == "/health":
+                code, body, ctype = 200, b'{"ok": true}', "application/json"
+            elif route == "/api/status":
                 snap = collect_snapshot(state_root, local_hermes)
-                if self.path.startswith("/api/status"):
-                    body = json.dumps(snap, indent=2).encode("utf-8")
-                    ctype = "application/json"
-                else:
-                    body = render_html(snap).encode("utf-8")
-                    ctype = "text/html; charset=utf-8"
-            self.send_response(200)
+                code, body, ctype = 200, json.dumps(snap, indent=2).encode("utf-8"), "application/json"
+            elif route in ("/", "/index.html"):
+                snap = collect_snapshot(state_root, local_hermes)
+                code, body, ctype = 200, render_html(snap).encode("utf-8"), "text/html; charset=utf-8"
+            else:
+                code, body, ctype = 404, b"Not Found", "text/plain; charset=utf-8"
+            self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -139,7 +142,7 @@ def main() -> None:
             return
 
     srv = ThreadingHTTPServer((host, port), Handler)
-    print(f"Serving zero-PII genealogy monitor at http://{host}:{port}/", flush=True)
+    print(f"Serving zero-PII genealogy monitor on port {port}", flush=True)
     try:
         srv.serve_forever()
     finally:
