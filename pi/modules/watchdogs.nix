@@ -126,7 +126,7 @@ in
         FAILED=1
       fi
 
-      for unit in supermemory supermemory-tailscale-proxy samba-smbd hermes-gateway hermes-dashboard photoprism digest-board jobsearch-serve govee-lights llm-arbiter; do
+      for unit in supermemory supermemory-tailscale-proxy samba-smbd hermes-gateway hermes-dashboard photoprism digest-board jobsearch-serve govee-lights llm-arbiter genealogy-monitor; do
         if ! ${pkgs.systemd}/bin/systemctl is-active --quiet "$unit"; then
           echo "WATCHDOG FAIL: $unit is not active" >&2
           FAILED=1
@@ -197,6 +197,7 @@ in
         check_http_health "photoprism" "http://''${PI_TAILSCALE_IP}:2342/"
         check_http_health "digest-board" "http://''${PI_TAILSCALE_IP}:9130/"
         check_http_health "jobsearch-serve" "http://''${PI_TAILSCALE_IP}:8770/"
+        check_http_health "genealogy-monitor" "http://''${PI_TAILSCALE_IP}:8787/health"
         check_http_health "govee-lights" "http://''${PI_TAILSCALE_IP}:8900/"
         check_http_health "llm-arbiter" "http://''${PI_TAILSCALE_IP}:8081/health"
         check_http_health "supermemory-tailscale-proxy" "http://''${PI_TAILSCALE_IP}:6767/"

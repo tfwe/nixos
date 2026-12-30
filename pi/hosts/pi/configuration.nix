@@ -97,6 +97,7 @@
           6767 # supermemory (tailnet proxy -> 127.0.0.1:6767)
           8081 # llm-arbiter (Pi WoL gateway + cloud failover)
           8770 # jobsearch-serve
+          8787 # genealogy-monitor (zero-PII phone dashboard)
           8900 # govee-lights
           9119 # hermes-dashboard
           9120 # hermes-mcp-sandbox
