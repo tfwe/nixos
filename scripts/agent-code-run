@@ -40,6 +40,7 @@ ALLOW_EXPENSIVE="0"
 AGY_EFFORT="${AGENT_CODE_AGY_EFFORT:-}"
 CHECK_CMD=""
 TIMEOUT_SEC="600"
+REMOTE_CONTROL="${AGENT_CODE_RUN_REMOTE_CONTROL:-1}"
 CALLER="agent"
 DRY_RUN="0"
 ALLOW_FROZEN="0"
@@ -79,6 +80,7 @@ Options:
   --effort <level>      agy effort (omitted automatically for *orchestrator* models)
   --check <cmd>         Shell verification command to run before committing
   --timeout <sec>       agy-run timeout in seconds (default: 600)
+  --no-remote-control   disable Antigravity Remote Control streaming (or set AGENT_CODE_RUN_REMOTE_CONTROL=0)
   --from <agent>        Calling agent name for agent-bus log (e.g. grok, gemini, hermes, agy)
   --dry-run             Run edits & checks without committing, pushing, or opening a PR
   --allow-frozen        Override the safety block on ~/pi-nixos
@@ -109,6 +111,7 @@ while [[ $# -gt 0 ]]; do
     --effort) AGY_EFFORT="$2"; shift 2 ;;
     --check) CHECK_CMD="$2"; shift 2 ;;
     --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+    --no-remote-control) REMOTE_CONTROL=0; shift ;;
     --from) CALLER="$2"; shift 2 ;;
     --dry-run) DRY_RUN="1"; shift ;;
     --allow-frozen) ALLOW_FROZEN="1"; shift ;;
@@ -450,7 +453,8 @@ Produce a concise, concrete, file-by-file implementation plan covering:
 ### Task
 $TASK_TEXT
 EOF
-  PLAN_ARGS=(--mode plan --model "$PLAN_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC")
+  PLAN_ARGS=(--mode plan --model "$PLAN_MODEL" --yes --timeout "$TIMEOUT_SEC")
+  if [[ "$REMOTE_CONTROL" == "0" ]]; then PLAN_ARGS+=(--no-remote-control); fi
   if [[ -n "$AGY_EFFORT" && "$PLAN_MODEL" != *orchestrator* ]]; then
     PLAN_ARGS+=(--effort "$AGY_EFFORT")
   fi
@@ -542,7 +546,9 @@ Produce a concise, concrete, file-by-file implementation plan (exact files, inte
 $TASK_TEXT
 EOF
   echo "==> Stage 1/2: Planning with --plan-tier $PLAN_TIER (model=$PLAN_MODEL)..."
-  agy-run --mode plan --model "$PLAN_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC" < "$PLAN_PROMPT" > "$PLAN_RESULT"
+  PLAN_STAGE_ARGS=(--mode plan --model "$PLAN_MODEL" --yes --timeout "$TIMEOUT_SEC")
+  if [[ "$REMOTE_CONTROL" == "0" ]]; then PLAN_STAGE_ARGS+=(--no-remote-control); fi
+  agy-run "${PLAN_STAGE_ARGS[@]}" < "$PLAN_PROMPT" > "$PLAN_RESULT"
   GENERATED_PLAN="$(cat "$PLAN_RESULT")"
   if [[ -n "$PLAN_OUT" ]]; then
     cp "$PLAN_RESULT" "$PLAN_OUT"
@@ -591,9 +597,11 @@ if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
   echo "==> Running staged-coder (local qwen4; plan=$PLAN_SLUG rescue=$RESCUE_SLUG)..."
   AGY_PLAN_MODEL="$PLAN_SLUG" \
   AGY_RESCUE_MODEL="$RESCUE_SLUG" \
+  AGY_RUN_REMOTE_CONTROL="$REMOTE_CONTROL" \
   staged-coder --repo "$REPO_REAL" --branch "$BRANCH" --title "$PR_TITLE" --prompt-file "$PROMPT_OUT" --dry-run
 else
-  AGY_ARGS=(--mode accept-edits --model "$AGY_MODEL" --no-remote-control --yes --timeout "$TIMEOUT_SEC")
+  AGY_ARGS=(--mode accept-edits --model "$AGY_MODEL" --yes --timeout "$TIMEOUT_SEC")
+  if [[ "$REMOTE_CONTROL" == "0" ]]; then AGY_ARGS+=(--no-remote-control); fi
   if [[ -n "$AGY_EFFORT" && "$AGY_MODEL" != *orchestrator* ]]; then
     AGY_ARGS+=(--effort "$AGY_EFFORT")
   fi
