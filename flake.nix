@@ -223,6 +223,7 @@
           ./pi/modules/govee-lights.nix
           llm-arbiter.nixosModules.default
           ./pi/modules/llm-arbiter.nix
+          ./pi/modules/genealogy-monitor.nix
         ];
       };
     };
