@@ -38,6 +38,13 @@ AGY = (
     )
 )
 JOURNAL = os.environ.get("AGY_RUN_JOURNAL", "/home/carlo/.hermes/state/agy-usage.jsonl")
+LIVE_JOURNAL = os.environ.get("AGY_RUN_LIVE_JOURNAL", "/home/carlo/.hermes/state/agy-live.jsonl")
+
+
+def journal_live(entry):
+    os.makedirs(os.path.dirname(LIVE_JOURNAL), exist_ok=True)
+    with open(LIVE_JOURNAL, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def journal(entry):
@@ -118,6 +125,8 @@ def main():
         "skip_permissions": bool(args.yes),
         "remote_control": remote_control,
     }
+    run_id = f"{os.getpid()}-{int(time.time())}"
+    journal_live({"event": "start", "run_id": run_id, "timestamp": entry["timestamp"], "model": args.model, "mode": args.mode, "remote_control": remote_control})
     wall_start = time.monotonic()
     status = "error"
     result = {}
@@ -174,6 +183,8 @@ def main():
         journal(entry)
         print(f"agy-run: {entry['error']}", file=sys.stderr)
         sys.exit(1)
+    finally:
+        journal_live({"event": "end", "run_id": run_id, "timestamp": datetime.datetime.now().isoformat(timespec="seconds"), "model": args.model, "mode": args.mode, "status": status, "wall_seconds": entry.get("wall_seconds", round(time.monotonic() - wall_start, 2))})
 
 
 if __name__ == "__main__":
