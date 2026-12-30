@@ -15,7 +15,7 @@ Options:
   --yes          pass --dangerously-skip-permissions (auto-approve tool permissions)
   --no-remote-control  do not pass --remote-control (or set AGY_RUN_REMOTE_CONTROL=0)
 Stdout: the answer text (or, with --schema, the parsed JSON object, pretty-printed).
-Journal: appends exactly one JSONL line per call to ~/.hermes/state/agy-usage.jsonl (includes remote_control)
+Journal: appends one JSONL line per call to ~/.hermes/state/agy-usage.jsonl (AGY_RUN_JOURNAL) and live start/end events to ~/.hermes/state/agy-live.jsonl (AGY_RUN_LIVE_JOURNAL)
 Exit: 0 on success; non-zero with the captured error on agy failure or timeout.
 """
 import argparse
@@ -42,9 +42,14 @@ LIVE_JOURNAL = os.environ.get("AGY_RUN_LIVE_JOURNAL", "/home/carlo/.hermes/state
 
 
 def journal_live(entry):
-    os.makedirs(os.path.dirname(LIVE_JOURNAL), exist_ok=True)
-    with open(LIVE_JOURNAL, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    try:
+        parent = os.path.dirname(LIVE_JOURNAL)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(LIVE_JOURNAL, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(f"agy-run: live journal write failed: {exc}", file=sys.stderr)
 
 
 def journal(entry):
@@ -166,6 +171,7 @@ def main():
                 try:
                     parsed = json.loads(resp)
                 except json.JSONDecodeError as e:
+                    status = "schema_parse_error"
                     print(f"agy-run: schema output does not parse as JSON: {e}\nraw: {resp[:500]}",
                           file=sys.stderr)
                     sys.exit(3)
@@ -177,6 +183,7 @@ def main():
             print(f"agy-run: failed (status={status}): {error_text}", file=sys.stderr)
             sys.exit(1)
     except subprocess.TimeoutExpired:
+        status = "timeout"
         entry["wall_seconds"] = round(time.monotonic() - wall_start, 2)
         entry["status"] = "timeout"
         entry["error"] = f"agy did not finish within {args.timeout}s print-timeout"
