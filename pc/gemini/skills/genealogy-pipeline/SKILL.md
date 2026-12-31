@@ -31,7 +31,7 @@ Defer repo-specific rules, source compliance, ADRs, and client SOP to:
 3. Run batches autonomously via `genpipe run` (backed by SQLite WAL leases and `worker.py`) rather than manual 2-minute polling loops.
 4. Route Tier 0 (deterministic code) -> Tier 1 (local `qwen4`) -> Tier 2 (`gemini-helium-*` or `gemini-4-hydrogen-*`) -> Tier 3 (`gemini-4-neon-*` or `claude-sonnet-5-5-*` on escalation only), enforcing `max_cost_usd` in `manifest.json`.
 5. Keep FamilySearch human-in-the-loop via `remote-browser-takeover`; on `AUTH_EXPIRED`, pause only auth-gated jobs and alert with the Tailscale noVNC link while offline stages continue.
-6. Confirm all AI-extracted citations visually (`UNVERIFIED` -> `VERIFIED`) before running `genpipe export-gedcom`.
+6. Verify AI-extracted citations before running `genpipe export-gedcom`: promote citations either via `verify.verify_citation_consensus` (`UNVERIFIED` -> `CONSENSUS_VERIFIED` when >=2 independent allowed models agree at high confidence `>= 0.85`, `illegible_ratio <= 0.10`) or explicit human review (`VERIFIED`). Conflicts and low-resolution/low-confidence records are flagged `NEEDS_REVIEW` and excluded from default exports; human `VERIFIED` records are never downgraded by AI.
 
 ## Gotchas
 
