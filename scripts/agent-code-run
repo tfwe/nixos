@@ -598,7 +598,7 @@ if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
   AGY_PLAN_MODEL="$PLAN_SLUG" \
   AGY_RESCUE_MODEL="$RESCUE_SLUG" \
   AGY_RUN_REMOTE_CONTROL="$REMOTE_CONTROL" \
-  staged-coder --repo "$REPO_REAL" --branch "$BRANCH" --title "$PR_TITLE" --prompt-file "$PROMPT_OUT" --dry-run
+  staged-coder --repo "$REPO_REAL" --branch "$BRANCH" --title "$PR_TITLE" --prompt-file "$PROMPT_OUT" --no-pr
 else
   AGY_ARGS=(--mode accept-edits --model "$AGY_MODEL" --yes --timeout "$TIMEOUT_SEC")
   if [[ "$REMOTE_CONTROL" == "0" ]]; then AGY_ARGS+=(--no-remote-control); fi
