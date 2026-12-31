@@ -25,7 +25,7 @@ Never commit or paste the printed credentials or `*.ts.net` hostname into git, s
 3. Set **Name** to `SWE`, paste the **MCP Server URL** (`https://<pi-funnel-host>/mcp`), expand **Additional settings**, and paste the **OAuth Client ID** and **OAuth Client Secret** printed in Step 1.
 4. Select **Next**, approve the OAuth prompt, review the actions, and select **Connect**.
 
-## Step 3: Self-Bootstrap All 11 Custom Skills in One Prompt
+## Step 3: Self-Bootstrap All 12 Custom Skills in One Prompt
 
 Open a new chat in the second Gemini account (with `@SWE` connected) and paste:
 
@@ -33,6 +33,7 @@ Open a new chat in the second Gemini account (with `@SWE` connected) and paste:
 
 Included skills (`pc/gemini/skills/`):
 - `ai-memory-inbox`
+- `carlo-voice`
 - `editorial-visuals`
 - `gemini-session-compact`
 - `genealogy-pipeline`
