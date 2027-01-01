@@ -21,6 +21,7 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         self.fake_home.mkdir()
         self.gh_log = self.root / "gh.log"
         self.bus_log = self.root / "bus.log"
+        self.staged_log = self.root / "staged.log"
 
         subprocess.run(["git", "init", "--bare", "-b", "main", str(self.origin)], check=True, capture_output=True)
         subprocess.run(["git", "clone", str(self.origin), str(self.repo)], check=True, capture_output=True)
@@ -35,7 +36,7 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         self._write_exe("agy", "#!/usr/bin/env bash\nif [[ \"$1\" == \"models\" ]]; then\n  echo \"gemini-4-neon-medium\"\n  echo \"gemini-4-neon-high\"\n  exit 0\nfi\nexit 0\n")
         self._write_exe("agent-bus", f"#!/usr/bin/env bash\necho \"$*\" >> {self.bus_log}\nexit 0\n")
         self._write_exe("gh", f"#!/usr/bin/env bash\necho \"$*\" >> {self.gh_log}\nif [[ \"$1\" == \"pr\" && \"$2\" == \"view\" ]]; then exit 1; fi\nif [[ \"$1\" == \"pr\" && \"$2\" == \"create\" ]]; then echo \"https://github.com/tfwe/test/pull/1\"; exit 0; fi\nexit 0\n")
-        self._write_exe("staged-coder", "#!/usr/bin/env bash\nset -euo pipefail\nTARGET=\"${STUB_EDIT_FILE:-allowed.txt}\"\necho \"edited\" >> \"$TARGET\"\ngit add -A\ngit commit --no-verify -m \"staged-coder stage4 commit\" >/dev/null\nexit 0\n")
+        self._write_exe("staged-coder", f"#!/usr/bin/env bash\nset -euo pipefail\necho \"$*\" >> {self.staged_log}\nTARGET=\"${{STUB_EDIT_FILE:-allowed.txt}}\"\necho \"edited\" >> \"$TARGET\"\ngit add -A\ngit commit --no-verify -m \"staged-coder stage4 commit\" >/dev/null\nexit 0\n")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -66,6 +67,9 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         self.assertEqual(after_head, base_head)
         status = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.repo, text=True)
         self.assertIn(" M allowed.txt", status)
+        staged_args = self.staged_log.read_text(encoding="utf-8")
+        self.assertIn("--no-pr", staged_args)
+        self.assertNotIn("--dry-run", staged_args)
         self.assertFalse(self.gh_log.exists())
         self.assertTrue(self.bus_log.exists())
 
@@ -77,6 +81,9 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         self.assertNotEqual(after_head, base_head)
         msg = subprocess.check_output(["git", "log", "-1", "--pretty=%s"], cwd=self.repo, text=True).strip()
         self.assertEqual(msg, "feat: stubbed qwen4 test")
+        staged_args = self.staged_log.read_text(encoding="utf-8")
+        self.assertIn("--no-pr", staged_args)
+        self.assertNotIn("--dry-run", staged_args)
         self.assertTrue(self.gh_log.exists())
         self.assertIn("pr create --draft", self.gh_log.read_text(encoding="utf-8"))
         self.assertTrue(self.bus_log.exists())
@@ -121,6 +128,28 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         res = self._run(["--branch", "feat/behind-main", "--reuse-branch"])
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("requires feat/behind-main to include origin/main first", res.stderr)
+
+    def test_qwen4_reuse_branch_happy_path_preserves_prior_commits(self) -> None:
+        subprocess.run(["git", "checkout", "-b", "feat/reuse-ok"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "allowed.txt").write_text("prior-commit\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-am", "prior feature commit"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "feat/reuse-ok"], cwd=self.repo, check=True, capture_output=True)
+        prior_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
+        res = self._run(["--branch", "feat/reuse-ok", "--reuse-branch"])
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        parent_head = subprocess.check_output(["git", "rev-parse", "HEAD^"], cwd=self.repo, text=True).strip()
+        self.assertEqual(parent_head, prior_head)
+
+    def test_qwen4_refuses_existing_remote_branch_without_reuse_branch(self) -> None:
+        subprocess.run(["git", "checkout", "-b", "feat/remote-exists"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "allowed.txt").write_text("remote-commit\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-am", "remote"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "feat/remote-exists"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "main"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "branch", "-D", "feat/remote-exists"], cwd=self.repo, check=True, capture_output=True)
+        res = self._run(["--branch", "feat/remote-exists"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("remote branch origin/feat/remote-exists already exists", res.stderr)
 
 
 if __name__ == "__main__":

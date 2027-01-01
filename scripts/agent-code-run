@@ -594,8 +594,17 @@ if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
     exit 1
   fi
   IFS=$'\t' read -r RESCUE_SLUG _ _ <<< "$RES_QRESCUE"
+  REMOTE_BRANCH_EXISTS=0
+  LS_RC=0
+  git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1 || LS_RC=$?
+  if [[ "$LS_RC" -eq 0 ]]; then
+    REMOTE_BRANCH_EXISTS=1
+  elif [[ "$LS_RC" -ne 2 ]]; then
+    echo "ERROR: failed to query origin/$BRANCH via git ls-remote (exit $LS_RC)." >&2
+    exit 1
+  fi
   if [[ "$REUSE_BRANCH" == "1" ]]; then
-    if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+    if [[ "$REMOTE_BRANCH_EXISTS" == "1" ]]; then
       git fetch origin "$BRANCH"
       if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$BRANCH")" ]]; then
         echo "ERROR: --reuse-branch with --backend qwen4 requires local HEAD to match origin/$BRANCH (push local commits first; staged-coder resets to origin/$BRANCH)." >&2
@@ -609,6 +618,9 @@ if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
       echo "ERROR: --reuse-branch with --backend qwen4 requires $BRANCH to include origin/main first (merge/rebase origin/main before running)." >&2
       exit 1
     fi
+  elif [[ "$REMOTE_BRANCH_EXISTS" == "1" ]]; then
+    echo "ERROR: remote branch origin/$BRANCH already exists. Pick a new branch name or pass --reuse-branch with local HEAD synced to origin/$BRANCH." >&2
+    exit 1
   fi
   PRE_RUN_HEAD="$(git rev-parse HEAD)"
   echo "==> Running staged-coder (local qwen4; plan=$PLAN_SLUG rescue=$RESCUE_SLUG)..."
