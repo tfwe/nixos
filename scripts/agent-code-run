@@ -594,11 +594,23 @@ if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
     exit 1
   fi
   IFS=$'\t' read -r RESCUE_SLUG _ _ <<< "$RES_QRESCUE"
+  if [[ "$REUSE_BRANCH" == "1" ]] && ! git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+    if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+      echo "ERROR: --reuse-branch with --backend qwen4 requires origin/$BRANCH to be pushed first (staged-coder resets unpushed local branches to origin/main)." >&2
+      exit 1
+    fi
+  fi
+  PRE_RUN_HEAD="$(git rev-parse HEAD)"
   echo "==> Running staged-coder (local qwen4; plan=$PLAN_SLUG rescue=$RESCUE_SLUG)..."
   AGY_PLAN_MODEL="$PLAN_SLUG" \
   AGY_RESCUE_MODEL="$RESCUE_SLUG" \
   AGY_RUN_REMOTE_CONTROL="$REMOTE_CONTROL" \
   staged-coder --repo "$REPO_REAL" --branch "$BRANCH" --title "$PR_TITLE" --prompt-file "$PROMPT_OUT" --no-pr
+  # staged-coder --no-pr commits in Stage 4; reset mixed back to PRE_RUN_HEAD so
+  # agent-code-run owns hygiene/--files gating, --dry-run, commit, push, and PR creation.
+  if [[ "$(git rev-parse HEAD)" != "$PRE_RUN_HEAD" ]]; then
+    git reset --mixed "$PRE_RUN_HEAD"
+  fi
 else
   AGY_ARGS=(--mode accept-edits --model "$AGY_MODEL" --yes --timeout "$TIMEOUT_SEC")
   if [[ "$REMOTE_CONTROL" == "0" ]]; then AGY_ARGS+=(--no-remote-control); fi
