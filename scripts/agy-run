@@ -58,6 +58,18 @@ def journal(entry):
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def resolve_wsl_interop():
+    cur = os.environ.get("WSL_INTEROP", "")
+    if cur and os.path.exists(cur):
+        return cur
+    import glob
+    candidates = sorted(glob.glob("/run/WSL/*_interop"), key=os.path.getmtime, reverse=True)
+    for sock in candidates:
+        if os.path.exists(sock):
+            return sock
+    return ""
+
+
 def flatten_usage(result):
     out = {}
     usage = result.get("usage") or {}
@@ -119,7 +131,19 @@ def main():
                 cmd += ["--add-dir", win_cwd]
         except Exception:
             pass
-    cmd += ["-p", prompt]
+    prompt_tmp_path = None
+    if AGY.lower().endswith(".exe") and len(prompt.encode("utf-8")) > 20000:
+        import tempfile
+        tmp_dir = "/tmp/agy-run-prompts"
+        os.makedirs(tmp_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=tmp_dir, prefix="prompt-", suffix=".txt", delete=False) as tf:
+            tf.write(prompt)
+            prompt_tmp_path = tf.name
+        win_tmp_dir = subprocess.check_output(["wslpath", "-w", tmp_dir], text=True, timeout=5).strip()
+        win_tmp_file = subprocess.check_output(["wslpath", "-w", prompt_tmp_path], text=True, timeout=5).strip()
+        cmd += ["--add-dir", win_tmp_dir, "-p", f"Read the complete prompt in {win_tmp_file} using read_file and follow every instruction inside it verbatim."]
+    else:
+        cmd += ["-p", prompt]
 
     entry = {
         "timestamp": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -138,7 +162,12 @@ def main():
     error_text = ""
 
     try:
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout + 30)
+        run_env = os.environ.copy()
+        if AGY.lower().endswith(".exe"):
+            interop = resolve_wsl_interop()
+            if interop:
+                run_env["WSL_INTEROP"] = interop
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout + 30, env=run_env)
         wall = round(time.monotonic() - wall_start, 2)
         entry["wall_seconds"] = wall
         if proc.returncode == 0:
@@ -191,6 +220,11 @@ def main():
         print(f"agy-run: {entry['error']}", file=sys.stderr)
         sys.exit(1)
     finally:
+        if prompt_tmp_path:
+            try:
+                os.unlink(prompt_tmp_path)
+            except OSError:
+                pass
         journal_live({"event": "end", "run_id": run_id, "timestamp": datetime.datetime.now().isoformat(timespec="seconds"), "model": args.model, "mode": args.mode, "status": status, "wall_seconds": entry.get("wall_seconds", round(time.monotonic() - wall_start, 2))})
 
 
