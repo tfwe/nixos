@@ -594,9 +594,19 @@ if [[ "$EFFECTIVE_BACKEND" == "qwen4" ]]; then
     exit 1
   fi
   IFS=$'\t' read -r RESCUE_SLUG _ _ <<< "$RES_QRESCUE"
-  if [[ "$REUSE_BRANCH" == "1" ]] && ! git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
-    if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+  if [[ "$REUSE_BRANCH" == "1" ]]; then
+    if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+      git fetch origin "$BRANCH"
+      if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "origin/$BRANCH")" ]]; then
+        echo "ERROR: --reuse-branch with --backend qwen4 requires local HEAD to match origin/$BRANCH (push local commits first; staged-coder resets to origin/$BRANCH)." >&2
+        exit 1
+      fi
+    elif [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
       echo "ERROR: --reuse-branch with --backend qwen4 requires origin/$BRANCH to be pushed first (staged-coder resets unpushed local branches to origin/main)." >&2
+      exit 1
+    fi
+    if ! git merge-base --is-ancestor origin/main HEAD; then
+      echo "ERROR: --reuse-branch with --backend qwen4 requires $BRANCH to include origin/main first (merge/rebase origin/main before running)." >&2
       exit 1
     fi
   fi

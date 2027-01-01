@@ -16,8 +16,11 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         self.origin = self.root / "origin.git"
         self.repo = self.root / "repo"
         self.bin_dir = self.root / "bin"
+        self.fake_home = self.root / "home"
         self.bin_dir.mkdir()
+        self.fake_home.mkdir()
         self.gh_log = self.root / "gh.log"
+        self.bus_log = self.root / "bus.log"
 
         subprocess.run(["git", "init", "--bare", "-b", "main", str(self.origin)], check=True, capture_output=True)
         subprocess.run(["git", "clone", str(self.origin), str(self.repo)], check=True, capture_output=True)
@@ -30,6 +33,7 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         subprocess.run(["git", "push", "-u", "origin", "main"], cwd=self.repo, check=True, capture_output=True)
 
         self._write_exe("agy", "#!/usr/bin/env bash\nif [[ \"$1\" == \"models\" ]]; then\n  echo \"gemini-4-neon-medium\"\n  echo \"gemini-4-neon-high\"\n  exit 0\nfi\nexit 0\n")
+        self._write_exe("agent-bus", f"#!/usr/bin/env bash\necho \"$*\" >> {self.bus_log}\nexit 0\n")
         self._write_exe("gh", f"#!/usr/bin/env bash\necho \"$*\" >> {self.gh_log}\nif [[ \"$1\" == \"pr\" && \"$2\" == \"view\" ]]; then exit 1; fi\nif [[ \"$1\" == \"pr\" && \"$2\" == \"create\" ]]; then echo \"https://github.com/tfwe/test/pull/1\"; exit 0; fi\nexit 0\n")
         self._write_exe("staged-coder", "#!/usr/bin/env bash\nset -euo pipefail\nTARGET=\"${STUB_EDIT_FILE:-allowed.txt}\"\necho \"edited\" >> \"$TARGET\"\ngit add -A\ngit commit --no-verify -m \"staged-coder stage4 commit\" >/dev/null\nexit 0\n")
 
@@ -45,6 +49,8 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
     def _run(self, args: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
+        env["HOME"] = str(self.fake_home)
+        env["AGY_RUN_AGY"] = str(self.bin_dir / "agy")
         if extra_env:
             env.update(extra_env)
         task_file = self.root / "task.md"
@@ -61,6 +67,7 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         status = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.repo, text=True)
         self.assertIn(" M allowed.txt", status)
         self.assertFalse(self.gh_log.exists())
+        self.assertTrue(self.bus_log.exists())
 
     def test_qwen4_normal_run_commits_pushes_and_creates_draft_pr(self) -> None:
         base_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
@@ -72,6 +79,7 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         self.assertEqual(msg, "feat: stubbed qwen4 test")
         self.assertTrue(self.gh_log.exists())
         self.assertIn("pr create --draft", self.gh_log.read_text(encoding="utf-8"))
+        self.assertTrue(self.bus_log.exists())
 
     def test_qwen4_enforces_files_scope_gate_after_stage4_reset(self) -> None:
         base_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
@@ -89,6 +97,30 @@ class AgentCodeRunQwen4Tests(unittest.TestCase):
         res = self._run(["--branch", "feat/unpushed", "--reuse-branch"])
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("requires origin/feat/unpushed to be pushed first", res.stderr)
+
+    def test_qwen4_reuse_branch_refuses_unpushed_commits_on_pushed_branch(self) -> None:
+        subprocess.run(["git", "checkout", "-b", "feat/pushed-ahead"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "allowed.txt").write_text("pushed-commit\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-am", "pushed"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "feat/pushed-ahead"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "allowed.txt").write_text("unpushed-commit\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-am", "unpushed"], cwd=self.repo, check=True, capture_output=True)
+        res = self._run(["--branch", "feat/pushed-ahead", "--reuse-branch"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("requires local HEAD to match origin/feat/pushed-ahead", res.stderr)
+
+    def test_qwen4_reuse_branch_refuses_branch_behind_origin_main(self) -> None:
+        subprocess.run(["git", "checkout", "-b", "feat/behind-main"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "allowed.txt").write_text("branch-commit\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-am", "branch"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "push", "-u", "origin", "feat/behind-main"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "main"], cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "other.txt").write_text("main-advanced\n", encoding="utf-8")
+        subprocess.run(["git", "commit", "-am", "advance main"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=self.repo, check=True, capture_output=True)
+        res = self._run(["--branch", "feat/behind-main", "--reuse-branch"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("requires feat/behind-main to include origin/main first", res.stderr)
 
 
 if __name__ == "__main__":
