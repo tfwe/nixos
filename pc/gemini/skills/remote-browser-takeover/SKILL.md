@@ -28,7 +28,11 @@ Run a single-line `swe_shell` command on `pc` to verify `remote-browser` is in `
 command -v remote-browser && remote-browser status
 ```
 
-If `remote-browser` is missing on `pc`, install the bundled scripts (`scripts/remote-browser.sh` and `scripts/cdp-helper.js`) into `~/remote-browser/`, mark them executable (`chmod +x`), and symlink `~/bin/remote-browser -> ~/remote-browser/remote-browser.sh`.
+If `remote-browser` is missing on `pc`, install the scripts from `~/nixos/pc/gemini/skills/remote-browser-takeover/scripts/` (`remote-browser.sh` and `cdp-helper.js`) into `~/remote-browser/`, mark them executable (`chmod +x`), and symlink `~/bin/remote-browser -> ~/remote-browser/remote-browser.sh`:
+
+```bash
+mkdir -p ~/remote-browser ~/bin && cp ~/nixos/pc/gemini/skills/remote-browser-takeover/scripts/{remote-browser.sh,cdp-helper.js} ~/remote-browser/ && chmod +x ~/remote-browser/remote-browser.sh ~/remote-browser/cdp-helper.js && ln -sf ~/remote-browser/remote-browser.sh ~/bin/remote-browser
+```
 
 ### 2. Start the Remote-Login Session
 
