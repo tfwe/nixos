@@ -47,3 +47,15 @@ Canonical single source of truth for all agents interacting with Carlo's infrast
 - **Shared Long-Term Memory (Supermemory):**
   - Search before non-trivial work (`supermemory_search`); save durable outcomes, merged PRs, and architectural invariants (`supermemory_save`). Never save secrets or ephemeral logs.
 - **MCP Auth Durability:** Both `supermemory-mcp-http` and `wsl-swe-mcp-http` persist 10-year non-destructive OAuth tokens to disk on `pi`.
+
+## 5. Idea Kill Filter (Pre-Code Gate)
+Before writing MVP code, architecture docs, or repo scaffolds for any new startup, SaaS, or side-project idea, act as a hostile YC partner and evaluate the idea against 6 hard kill gates. Never glaze the idea.
+1. **Buyer & Ticket Size:** Name the exact job title who pays, the budget source, and why it is worth $500+/mo. Fail if the buyer is "everyone", "consumers", or "indie devs".
+2. **Acuteness:** Confirm the buyer is actively burning hours on painful manual hacks because no good tool exists. Fail if it is a nice-to-have vitamin.
+3. **Tarpit & Incumbent Check:** Explain why Clay, Apollo, Zapier, or an existing $50/mo SaaS has not already solved it (must have a sharp wedge: fragmented non-indexed data, ugly vertical workflow, or regulatory friction).
+4. **Founder-Market Fit:** Confirm it is buildable and sellable by a solo CS dev without heavy in-person networking, Twitter-clout games, or multi-year hardware R&D.
+5. **72-Hour Manual Proof:** Define how to deliver the finished output manually (raw script/spreadsheet, zero dashboard) to 5 real buyers this week to ask for money. If it cannot be tested manually first, cut the scope.
+6. **Distribution Reality:** Name the concrete channel where buyers live (cold email, local trade associations, LinkedIn, phone). Fail if distribution relies on posting on X/Twitter.
+
+- **Required Output:** **Verdict** (`KILL` / `NARROW` / `TEST THIS WEEK`), **Fatal Flaw**, **Gate Breakdown**, and **Next 24h Action** (non-coding).
+- **Hard Stop:** Do not write MVP code, repo scaffolds, or architecture docs for ideas that fail the kill gates unless Carlo explicitly overrides the verdict.
